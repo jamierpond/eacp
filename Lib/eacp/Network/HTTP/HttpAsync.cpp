@@ -1,7 +1,11 @@
 #include "HttpAsync.h"
 
-#include <mutex>
-#include <thread>
+#include <eacp/Core/Threads/EventLoop.h>
+#include <eacp/Core/Threads/Mutex.h>
+#include <eacp/Core/Threads/Thread.h>
+#include <eacp/Core/Utils/Singleton.h>
+
+#include <atomic>
 
 namespace eacp::HTTP
 {
@@ -19,13 +23,19 @@ using PerformFn = std::function<Response(const Request&)>;
 
 // One request in flight: the callback waiting on the message thread, the
 // progress block the worker writes into - which is how a cancel reaches a
-// transfer already under way - and the flag that keeps the callback from
-// running once that cancel has happened.
+// transfer already under way - the flag that keeps the callback from running
+// once that cancel has happened, and the worker, joined when its reply is
+// delivered. A reply that never is - no loop ran again - leaves it detached.
 struct InFlight
 {
+    ~InFlight() { worker.detach(); }
+
     DownloadProgress progress;
     ResponseCallback callback;
     std::atomic<bool> cancelled {false};
+
+    Threads::Mutex workerMutex;
+    Threads::Thread worker {{.name = "HTTP Async"}};
 };
 
 using InFlightPtr = std::shared_ptr<InFlight>;
@@ -41,7 +51,7 @@ public:
         auto entry = std::make_shared<InFlight>();
         entry->callback = callback;
 
-        auto lock = std::lock_guard(mutex);
+        auto lock = Threads::ScopedLock(mutex);
         running.add(entry);
 
         return entry;
@@ -49,13 +59,13 @@ public:
 
     void remove(const InFlightPtr& entry)
     {
-        auto lock = std::lock_guard(mutex);
+        auto lock = Threads::ScopedLock(mutex);
         running.removeAllMatches(entry);
     }
 
     void cancelAll()
     {
-        auto lock = std::lock_guard(mutex);
+        auto lock = Threads::ScopedLock(mutex);
 
         for (const auto& entry: running)
         {
@@ -67,7 +77,7 @@ public:
     }
 
 private:
-    std::mutex mutex;
+    Threads::Mutex mutex;
     Vector<InFlightPtr> running;
 };
 
@@ -90,8 +100,21 @@ Response performCatching(const PerformFn& perform, const Request& req)
     }
 }
 
+// The worker posted the reply as its last act, so this waits only for it to
+// exit - but that exit runs thread-local destructors, OpenSSL's among them,
+// and a callback that lets the program end would otherwise race them against
+// the exit handlers that free what they touch.
+void joinWorker(InFlight& entry)
+{
+    auto lock = Threads::ScopedLock(entry.workerMutex);
+
+    entry.worker.join();
+}
+
 void deliver(const InFlightPtr& entry, const Response& response)
 {
+    joinWorker(*entry);
+
     if (entry->cancelled.load())
         return;
 
@@ -119,8 +142,10 @@ void start(const Request& req,
         Threads::callAsync(onMessageThread);
     };
 
-    auto worker = std::thread(work);
-    worker.detach();
+    // Under the lock deliver() takes, so the reply cannot be handled before
+    // the thread it has to join has been stored.
+    auto lock = Threads::ScopedLock(entry->workerMutex);
+    entry->worker.start(work);
 }
 } // namespace
 

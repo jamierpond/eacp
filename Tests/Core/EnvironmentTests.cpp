@@ -1,0 +1,133 @@
+#include "Common.h"
+
+#include <eacp/Core/Utils/Environment.h>
+
+#include <atomic>
+
+using namespace nano;
+using namespace eacp;
+
+namespace
+{
+constexpr auto variablesWrittenPerRound = 64;
+constexpr auto writeRounds = 5000;
+constexpr auto variableNamePrefix = "EACP_ENVIRONMENT_RACE_";
+constexpr auto unsetVariableName = "EACP_ENVIRONMENT_RACE_NEVER_SET";
+constexpr auto flagVariableName = "EACP_ENVIRONMENT_FLAG_UNDER_TEST";
+
+std::string getRaceVariableName(int index)
+{
+    return variableNamePrefix + std::to_string(index);
+}
+
+std::optional<bool> readFlagAs(std::optional<std::string_view> value)
+{
+    if (value)
+        setEnv(flagVariableName, *value);
+    else
+        unsetEnv(flagVariableName);
+
+    auto result = getEnvBool(flagVariableName);
+    check(getEnvFlag(flagVariableName) == result.value_or(false));
+    unsetEnv(flagVariableName);
+    return result;
+}
+} // namespace
+
+auto tEnvironmentFlagUnsetOrEmptyIsNone =
+    test("Environment/a flag that is unset or empty reads as none") = []
+{
+    check(readFlagAs(std::nullopt) == std::nullopt);
+    check(readFlagAs("") == std::nullopt);
+    check(readFlagAs("   ") == std::nullopt);
+};
+
+auto tEnvironmentFlagReadsOnWords =
+    test("Environment/a flag reads 1, true, yes and on as true") = []
+{
+    for (auto value: {"1", "true", "yes", "on", "TRUE", "True", "yEs", "ON"})
+        check(readFlagAs(value) == true);
+};
+
+auto tEnvironmentFlagReadsOffWords =
+    test("Environment/a flag reads 0, false, no and off as false") = []
+{
+    for (auto value: {"0", "false", "no", "off", "FALSE", "False", "nO", "Off"})
+        check(readFlagAs(value) == false);
+};
+
+auto tEnvironmentFlagIgnoresSurroundingWhitespace =
+    test("Environment/a flag ignores whitespace around its value") = []
+{
+    check(readFlagAs(" 1") == true);
+    check(readFlagAs("true ") == true);
+    check(readFlagAs("\t0\n") == false);
+    check(readFlagAs("  off  ") == false);
+};
+
+auto tEnvironmentFlagRejectsGarbage =
+    test("Environment/a flag that is none of the words reads as none") = []
+{
+    for (auto value: {"2", "-1", "maybe", "enabled", "1 0", "t", "yess"})
+        check(readFlagAs(value) == std::nullopt);
+};
+
+// Adding variables grows environ, which setenv may reallocate. Looking up a
+// name that is never set walks the whole array, so a reader on another thread
+// would touch the freed one if access were not serialised.
+auto tEnvironmentReadsWhileAnotherThreadWrites =
+    test("Environment/readsWhileAnotherThreadWrites") = []
+{
+    auto writerFinished = std::atomic {false};
+    auto reads = 0;
+    auto missingReads = 0;
+
+    auto reader =
+        Threads::Thread {[&]
+                         {
+                             while (!writerFinished.load())
+                             {
+                                 ++reads;
+
+                                 if (!getEnv(unsetVariableName).has_value())
+                                     ++missingReads;
+                             }
+                         }};
+
+    for (auto round = 0; round < writeRounds; ++round)
+    {
+        for (auto index = 0; index < variablesWrittenPerRound; ++index)
+            setEnv(getRaceVariableName(index), "1");
+
+        for (auto index = 0; index < variablesWrittenPerRound; ++index)
+            unsetEnv(getRaceVariableName(index));
+    }
+
+    writerFinished = true;
+    reader.join();
+
+    check(missingReads == reads);
+};
+
+// The parent hands the child a non-ASCII value through the process environment;
+// the child reads it with getEnvValue (EACP_CONSOLE_HARNESS_ARGV0 becomes its
+// program name) and prints it back in its error line.
+auto tEnvironmentNonAsciiReachesAChild =
+    test("Environment/a non-ASCII value reaches getEnv in a child as UTF-8") = []
+{
+    const auto text = std::u8string {u8"\u00dcn\u00efc\u00f8d\u00e9-\u65e5\u672c"};
+    const auto name = std::string {text.begin(), text.end()};
+
+    auto options = Processes::ProcessOptions {};
+    options.executable = EACP_CONSOLE_HARNESS;
+    options.arguments = {"--throw"};
+    options.environment.add(
+        {"EACP_CONSOLE_HARNESS_ARGV0", "some/dir/" + name + ".exe"});
+    auto result = Processes::run(std::move(options));
+
+    auto errorOutput = result.errorOutput;
+    std::erase(errorOutput, '\r');
+
+    check(result.exitCode == 1);
+    check(errorOutput == name + ": boom\n");
+};

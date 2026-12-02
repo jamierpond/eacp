@@ -18,4 +18,24 @@ double platformBackingScale(GPUView& view)
 
     return scale > 0.0 ? scale : 1.0;
 }
+
+ViewVisibility platformViewVisibility(GPUView& view)
+{
+    auto* nativeView = (__bridge UIView*) view.getHandle();
+
+    return decideViewVisibility({.hasWindow = nativeView.window != nil,
+                                 .viewHidden = nativeView.hidden == YES});
+}
+
+bool platformIsInLiveResize(GPUView&)
+{
+    return false;
+}
+
+void* platformObserveWindowVisibility(const Callback&)
+{
+    return nullptr;
+}
+
+void platformStopObservingWindowVisibility(void*) {}
 } // namespace eacp::GPU

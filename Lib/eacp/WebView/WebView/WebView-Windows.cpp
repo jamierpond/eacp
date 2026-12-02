@@ -2,17 +2,25 @@
 #include <algorithm>
 
 #include "WebView.h"
+#include "MessageOrigin.h"
 #include "StreamingRange.h"
 #include "WebViewDetail.h"
 #include "FileDrag-Windows.h"
+#include <eacp/Graphics/View/FileDragOut-Windows.h>
 #include <eacp/Graphics/DComp-Windows.h>
+#include <eacp/Graphics/Window/CompositionHostWindow-Windows.h>
+#include <eacp/Core/App/AppEnvironment.h>
+#include <eacp/Core/Plugins/ModuleInfo.h>
+#include <eacp/Core/Utils/Format.h>
 #include <eacp/Core/Utils/Strings.h>
 #include <eacp/Core/Threads/ThreadUtils.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include <memory>
 #include <queue>
+#include <utility>
 
 #include <objbase.h>
 #include <shlwapi.h>
@@ -27,8 +35,6 @@ namespace eacp::Graphics
 {
 
 using Microsoft::WRL::ComPtr;
-
-HWND findHostHwndForView(View* view);
 
 // Defined in Graphics/Keyboard-Windows.cpp: Windows virtual key -> framework
 // KeyCode (KeyCode::Unknown when unmapped). Lets forwarded keys carry the same
@@ -83,7 +89,7 @@ std::wstring defaultUserDataFolder(const std::string& suffix)
 
     wchar_t modulePath[MAX_PATH] = {};
     GetModuleFileNameW(
-        (HMODULE) eacp::Plugins::getCurrentModuleHandle(), modulePath, MAX_PATH);
+        (HMODULE) eacp::Plugins::getProductModuleHandle(), modulePath, MAX_PATH);
 
     auto moduleName = std::wstring {PathFindFileNameW(modulePath)};
     if (auto dot = moduleName.rfind(L'.'); dot != std::wstring::npos)
@@ -276,6 +282,7 @@ struct WebView::Native
         // release their connection while the heap is still valid. The shared
         // environment (popup mode) is owned by the opener; just drop our ref.
         webView.Reset();
+        dragController.Reset();
         compositionController.Reset();
         controller.Reset();
         environment.Reset();
@@ -303,8 +310,10 @@ struct WebView::Native
             return;
 
         // In visual hosting mode WebView2 is not an HWND, so it receives no
-        // native input. Route the framework's mouse events to it instead.
+        // native input. Route the framework's mouse events and the host
+        // window's file drags to it instead.
         owner.setHandlesMouseEvents(true);
+        owner.setAcceptsFileDrops(true);
 
         createRenderVisual();
 
@@ -471,6 +480,10 @@ struct WebView::Native
                         return E_NOINTERFACE;
                     }
 
+                    // Drag and drop arrives through the host window's drop
+                    // target, which this hands on (see handleFileDragEnter).
+                    ctrl->QueryInterface(IID_PPV_ARGS(&dragController));
+
                     controller->get_CoreWebView2(&webView);
                     applyBackground();
 
@@ -511,9 +524,7 @@ struct WebView::Native
 
     static std::string hresultHex(HRESULT hr)
     {
-        char buf[16];
-        std::snprintf(buf, sizeof buf, "%08lx", static_cast<unsigned long>(hr));
-        return buf;
+        return Strings::format("{:08x}", static_cast<unsigned long>(hr));
     }
 
     Microsoft::WRL::ComPtr<ICoreWebView2EnvironmentOptions> buildEnvironmentOptions()
@@ -948,6 +959,20 @@ struct WebView::Native
                 .Get());
     }
 
+    // WebMessageReceived fires for the top-level document only, and Source is
+    // that document's URI. NavigateToString (loadHTML without a base URL) puts
+    // the page at about:blank.
+    bool isFromTrustedSender(ICoreWebView2WebMessageReceivedEventArgs* args)
+    {
+        CoTaskMemString sourceRaw;
+
+        if (FAILED(args->get_Source(&sourceRaw)))
+            return false;
+
+        auto source = sourceRaw.toString();
+        return originPolicy.admit(detail::originOf(source), source == "about:blank");
+    }
+
     void setupEventHandlers()
     {
         if (!webView)
@@ -1020,6 +1045,9 @@ struct WebView::Native
                 [this](ICoreWebView2*,
                        ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT
                 {
+                    if (!isFromTrustedSender(args))
+                        return S_OK;
+
                     CoTaskMemString messageRaw;
                     args->get_WebMessageAsJson(&messageRaw);
                     if (!messageRaw)
@@ -1076,26 +1104,29 @@ struct WebView::Native
             &webMessageToken);
 
         // Auto-grant camera / microphone the way the macOS backend does via its
-        // requestMediaCapturePermissionForOrigin UIDelegate. Without a handler
-        // WebView2 leaves the request in its default state, so getUserMedia from
-        // a page loaded here would never be allowed. Other permission kinds fall
-        // through to WebView2's default (prompt) behaviour.
-        webView->add_PermissionRequested(
-            Microsoft::WRL::Callback<ICoreWebView2PermissionRequestedEventHandler>(
-                [](ICoreWebView2*,
-                   ICoreWebView2PermissionRequestedEventArgs* args) -> HRESULT
-                {
-                    auto kind = COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION;
-                    args->get_PermissionKind(&kind);
+        // requestMediaCapturePermissionForOrigin UIDelegate. Other permission
+        // kinds fall through to WebView2's default (prompt) behaviour, and so
+        // do camera / microphone with Options::promptForMediaCapture.
+        if (!options.promptForMediaCapture)
+        {
+            webView->add_PermissionRequested(
+                Microsoft::WRL::Callback<
+                    ICoreWebView2PermissionRequestedEventHandler>(
+                    [](ICoreWebView2*,
+                       ICoreWebView2PermissionRequestedEventArgs* args) -> HRESULT
+                    {
+                        auto kind = COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION;
+                        args->get_PermissionKind(&kind);
 
-                    if (kind == COREWEBVIEW2_PERMISSION_KIND_CAMERA
-                        || kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE)
-                        args->put_State(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
+                        if (kind == COREWEBVIEW2_PERMISSION_KIND_CAMERA
+                            || kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE)
+                            args->put_State(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
 
-                    return S_OK;
-                })
-                .Get(),
-            &permissionRequestedToken);
+                        return S_OK;
+                    })
+                    .Get(),
+                &permissionRequestedToken);
+        }
 
         // window.open / target="_blank" -> hand the embedder a new app-owned
         // WebView, mirroring the macOS createWebViewWithConfiguration delegate.
@@ -1241,9 +1272,9 @@ struct WebView::Native
     // back, because it can change while the controller is still initializing —
     // and because a window that has never been shown is not thereby hidden:
     // an offscreen snapshot of one still needs the page rendering.
-    void setControllerVisible(bool visible)
+    void setControllerVisible(bool visibleToUse)
     {
-        hostVisible = visible;
+        hostVisible = visibleToUse;
         applyControllerVisibility();
     }
 
@@ -1251,9 +1282,9 @@ struct WebView::Native
     // ancestor. Tracked apart from the host window's state because either one
     // alone is enough to hide the page, and neither may undo the other — a
     // parked service view must stay hidden when its window is shown again.
-    void setViewVisible(bool visible)
+    void setViewVisible(bool visibleToUse)
     {
-        viewVisible = visible;
+        viewVisible = visibleToUse;
         applyControllerVisibility();
     }
 
@@ -1275,14 +1306,8 @@ struct WebView::Native
         if (!compositionController)
             return;
 
-        // Bounds are in physical pixels (see updateBounds), so input points must
-        // be too. The framework hands us positions local to this View in logical
-        // units, so scale them up by the DPI factor.
-        auto scale = getDpiScale();
-        POINT pt = {static_cast<LONG>(std::lround(localPos.x * scale)),
-                    static_cast<LONG>(std::lround(localPos.y * scale))};
-
-        compositionController->SendMouseInput(kind, virtualKeys, mouseData, pt);
+        compositionController->SendMouseInput(
+            kind, virtualKeys, mouseData, toWebViewPixels(localPos, getDpiScale()));
     }
 
     // The button held during a drag. WebView2 treats a MOVE whose virtualKeys
@@ -1350,17 +1375,93 @@ struct WebView::Native
 
     void handleMouseWheel(const MouseEvent& event)
     {
-        // event.delta is in WHEEL_DELTA units; WebView2 expects the same value
-        // packed into mouseData. y drives the vertical wheel, x the horizontal.
+        // event.delta is in lines; WebView2 expects WHEEL_DELTA units packed
+        // into mouseData. y drives the vertical wheel, x the horizontal.
+        auto toWheelDelta = [](float lines)
+        {
+            return static_cast<uint32_t>(
+                static_cast<int32_t>(lines * static_cast<float>(WHEEL_DELTA)));
+        };
+
         if (event.delta.y != 0.f)
             sendMouse(COREWEBVIEW2_MOUSE_EVENT_KIND_WHEEL,
                       event.pos,
-                      static_cast<uint32_t>(static_cast<int32_t>(event.delta.y)));
+                      toWheelDelta(event.delta.y));
 
         if (event.delta.x != 0.f)
             sendMouse(COREWEBVIEW2_MOUSE_EVENT_KIND_HORIZONTAL_WHEEL,
                       event.pos,
-                      static_cast<uint32_t>(static_cast<int32_t>(event.delta.x)));
+                      toWheelDelta(event.delta.x));
+    }
+
+    // --- Native file drops ---------------------------------------------------
+    // Visual hosting leaves WebView2 no drop target of its own: the host
+    // window's is registered on the HWND and routes file drags to the view
+    // under the pointer. This view hands each one on to the browser with the
+    // drag's own data object, key state and effects, so the page gets its
+    // HTML5 drag events as a WKWebView's does natively.
+    bool handleFileDragEnter(const Point& localPos)
+    {
+        auto drag = currentOleFileDrag(hostHwnd);
+        auto effect = drag.allowedEffects;
+
+        pageFileDragEntered = dragController && drag.data != nullptr
+                              && SUCCEEDED(dragController->DragEnter(
+                                  drag.data,
+                                  drag.keyState,
+                                  toWebViewPixels(localPos, getDpiScale()),
+                                  &effect));
+
+        return webViewTakesFileDrag(pageFileDragEntered ? effect : DROPEFFECT_NONE,
+                                    ownFileDragOutInProgress);
+    }
+
+    bool handleFileDragMove(const Point& localPos)
+    {
+        if (!pageFileDragEntered)
+            return handleFileDragEnter(localPos);
+
+        auto drag = currentOleFileDrag(hostHwnd);
+        auto effect = drag.allowedEffects;
+
+        if (FAILED(dragController->DragOver(
+                drag.keyState, toWebViewPixels(localPos, getDpiScale()), &effect)))
+            effect = DROPEFFECT_NONE;
+
+        return webViewTakesFileDrag(effect, ownFileDragOutInProgress);
+    }
+
+    void handleFileDragExit()
+    {
+        if (std::exchange(pageFileDragEntered, false))
+            dragController->DragLeave();
+    }
+
+    // The page's own dragover verdict decides what the drop does: where it
+    // refused the files Chromium ends the drag with a dragleave, so a drop the
+    // copy cursor was only forced for (see webViewTakesFileDrag) never reaches
+    // a drop handler or navigates the page.
+    void handleFilesDropped(const Point& localPos)
+    {
+        if (!pageFileDragEntered)
+            handleFileDragEnter(localPos);
+
+        if (!std::exchange(pageFileDragEntered, false))
+            return;
+
+        auto drag = currentOleFileDrag(hostHwnd);
+        auto effect = drag.allowedEffects;
+
+        if (drag.data == nullptr)
+        {
+            dragController->DragLeave();
+            return;
+        }
+
+        dragController->Drop(drag.data,
+                             drag.keyState,
+                             toWebViewPixels(localPos, getDpiScale()),
+                             &effect);
     }
 
     // --- Native file drag-out -----------------------------------------------
@@ -1385,7 +1486,7 @@ struct WebView::Native
         if (paths.empty() || !hostHwnd)
             return;
 
-        auto ownerWindow = hostHwnd;
+        auto hostWindow = hostHwnd;
         auto dpiScale = getDpiScale();
         auto onDragStarted = owner.onFileDragStarted;
         auto onDragMoved = owner.onFileDragMoved;
@@ -1394,84 +1495,49 @@ struct WebView::Native
         if (FAILED(oleHr))
             return;
 
-        auto pidls = Vector<PIDLIST_ABSOLUTE> {};
+        auto dataObject = createFileDataObject(paths);
 
-        for (auto& path: paths)
+        if (dataObject)
         {
-            auto widePath = Strings::widen(path);
-            // SHParseDisplayName only accepts the OS-native separator: a path
-            // with forward slashes (which is how cross-platform code, e.g.
-            // std::filesystem generic paths, hands them over) fails to parse and
-            // yields no PIDL, so the drag silently never starts. Normalize first.
-            std::replace(widePath.begin(), widePath.end(), L'/', L'\\');
-            PIDLIST_ABSOLUTE pidl = nullptr;
-            if (SUCCEEDED(
-                    SHParseDisplayName(widePath.c_str(), nullptr, &pidl, 0, nullptr))
-                && pidl)
-                pidls.add(pidl);
-        }
+            if (onDragStarted)
+                onDragStarted();
 
-        if (!pidls.empty())
-        {
-            ComPtr<IShellItemArray> items;
-            if (SUCCEEDED(SHCreateShellItemArrayFromIDLists(
-                    static_cast<UINT>(pidls.size()),
-                    const_cast<LPCITEMIDLIST*>(pidls.data()),
-                    &items))
-                && items)
+            if (IsWindow(hostWindow))
             {
-                ComPtr<IDataObject> dataObject;
-                if (SUCCEEDED(items->BindToHandler(
-                        nullptr, BHID_DataObject, IID_PPV_ARGS(&dataObject)))
-                    && dataObject)
-                {
-                    if (onDragStarted)
-                        onDragStarted();
+                // Attach (not construct-from-raw) so the source keeps the
+                // single ref it is born with; the ComPtr releases it — and
+                // deletes the object — when the drag returns.
+                ComPtr<IDropSource> dropSource;
+                dropSource.Attach(new FileDragSource(
+                    [hostWindow, dpiScale]
+                    { return fileDragPointFromCursor(hostWindow, dpiScale); },
+                    onDragMoved));
 
-                    if (IsWindow(ownerWindow))
-                    {
-                        // Attach (not construct-from-raw) so the source keeps the
-                        // single ref it is born with; the ComPtr releases it — and
-                        // deletes the object — when the drag returns.
-                        ComPtr<IDropSource> dropSource;
-                        dropSource.Attach(new FileDragSource(
-                            [ownerWindow, dpiScale]
-                            {
-                                return fileDragPointFromCursor(ownerWindow,
-                                                               dpiScale);
-                            },
-                            onDragMoved));
+                // Over our own window the drop target is the host window's,
+                // which routes the drag back to this view; while this flag
+                // is up the view takes it anywhere, so the shell shows a copy
+                // cursor rather than ⊘ (see webViewTakesFileDrag). The loop
+                // can outlive this Native, so it is lowered only if not.
+                auto stillAlive = alive;
+                ownFileDragOutInProgress = true;
 
-                        // Register our own window as a drop target for the length
-                        // of the drag purely for cursor feedback (see
-                        // FileDragTarget) — without it the shell shows ⊘ over our
-                        // own window. Fails harmlessly (leaving the old ⊘) if
-                        // something else already owns the window's drop slot.
-                        ComPtr<IDropTarget> dropTarget;
-                        dropTarget.Attach(new FileDragTarget());
-                        auto registered = SUCCEEDED(
-                            RegisterDragDrop(ownerWindow, dropTarget.Get()));
+                DWORD effect = DROPEFFECT_NONE;
+                SHDoDragDrop(hostWindow,
+                             dataObject.Get(),
+                             dropSource.Get(),
+                             DROPEFFECT_COPY,
+                             &effect);
 
-                        DWORD effect = DROPEFFECT_NONE;
-                        SHDoDragDrop(ownerWindow,
-                                     dataObject.Get(),
-                                     dropSource.Get(),
-                                     DROPEFFECT_COPY,
-                                     &effect);
+                if (*stillAlive)
+                    ownFileDragOutInProgress = false;
 
-                        if (registered)
-                            RevokeDragDrop(ownerWindow);
-
-                        // The modal loop is over: report the release point so the
-                        // app can file the drop (or stand its filing UI down).
-                        onDragEnded(fileDragPointFromCursor(ownerWindow, dpiScale));
-                    }
-                }
+                // The modal loop is over: report the release point so the
+                // app can file the drop (or stand its filing UI down).
+                onDragEnded(fileDragPointFromCursor(hostWindow, dpiScale));
             }
         }
 
-        for (auto* pidl: pidls)
-            CoTaskMemFree(pidl);
+        dataObject.Reset();
 
         if (SUCCEEDED(oleHr))
             OleUninitialize();
@@ -1569,10 +1635,12 @@ struct WebView::Native
 
     WebView& owner;
     WebView::Options options;
+    detail::MessageOriginPolicy originPolicy {options};
     HWND hostHwnd = nullptr;
     ComPtr<ICoreWebView2Environment> environment;
     ComPtr<ICoreWebView2Controller> controller;
     ComPtr<ICoreWebView2CompositionController> compositionController;
+    ComPtr<ICoreWebView2CompositionController3> dragController;
     ComPtr<ICoreWebView2> webView;
 
     // The composition visual the browser renders into. It is a child of the
@@ -1622,6 +1690,13 @@ struct WebView::Native
     // Set by armWindowDrag (the __eacpWindowDrag bridge command); consumed by
     // the next mouseDragged, which hands the gesture to the OS move loop.
     bool windowDragArmed = false;
+
+    // Whether the routed file drag over this view has been entered into the
+    // page, so the browser is owed a DragOver, DragLeave or Drop.
+    bool pageFileDragEntered = false;
+
+    // Up while performFileDrag's SHDoDragDrop runs. See webViewTakesFileDrag.
+    bool ownFileDragOutInProgress = false;
 
     std::queue<std::function<void()>> pendingOperations;
     Vector<std::wstring> pendingDocStartScripts;
@@ -1690,6 +1765,9 @@ void WebView::loadURL(const std::string& url)
 
 void WebView::loadHTML(const std::string& html, const std::string& baseURL)
 {
+    if (baseURL.empty())
+        impl->originPolicy.trustInlineDocument();
+
     impl->ensureInitialized();
     impl->queueOperation(
         [this, html, baseURL]()
@@ -1893,8 +1971,8 @@ void WebView::takeSnapshot(SnapshotCallback callback)
                         }
 
                         Threads::callAsync(
-                            [callback, bytes = std::move(bytes), error]() mutable
-                            { callback(std::move(bytes), error); });
+                            [callback, pngBytes = std::move(bytes), error]() mutable
+                            { callback(std::move(pngBytes), error); });
                         return S_OK;
                     })
                     .Get());
@@ -1924,6 +2002,15 @@ void WebView::addScriptMessageHandler(const std::string& name,
         + name + "={postMessage:send};})();");
 
     impl->ensureInitialized();
+
+    // A document-start script only reaches documents created after it, but
+    // WKWebView exposes a handler to the page already loaded too. Mirror that:
+    // a handler added after the first navigation (e.g. a channel attached on
+    // demand) must work without a reload. The script is idempotent, so
+    // running it on the live page as well as on later loads is harmless.
+    if (impl->initialized && impl->webView)
+        impl->webView->ExecuteScript(script.c_str(), nullptr);
+
     impl->queueDocStartScript(std::move(script));
 }
 
@@ -1957,14 +2044,14 @@ void WebView::hostWindowMoved()
     impl->notifyParentWindowMoved();
 }
 
-void WebView::hostWindowVisibilityChanged(bool visible)
+void WebView::hostWindowVisibilityChanged(bool visibleToUse)
 {
-    impl->setControllerVisible(visible);
+    impl->setControllerVisible(visibleToUse);
 }
 
-void WebView::visibilityChanged(bool visible)
+void WebView::visibilityChanged(bool visibleToUse)
 {
-    impl->setViewVisible(visible);
+    impl->setViewVisible(visibleToUse);
 }
 
 // Visual hosting gives the WebView no input HWND of its own, and the key-focus
@@ -2015,6 +2102,26 @@ void WebView::mouseExited(const MouseEvent&)
 void WebView::mouseWheel(const MouseEvent& event)
 {
     impl->handleMouseWheel(event);
+}
+
+bool WebView::fileDragEnter(const Vector<std::string>&, Point position)
+{
+    return impl->handleFileDragEnter(position);
+}
+
+bool WebView::fileDragMove(const Vector<std::string>&, Point position)
+{
+    return impl->handleFileDragMove(position);
+}
+
+void WebView::fileDragExit()
+{
+    impl->handleFileDragExit();
+}
+
+void WebView::filesDropped(const Vector<std::string>&, Point position)
+{
+    impl->handleFilesDropped(position);
 }
 
 void WebView::armFileDrag(const Vector<std::string>& paths)
@@ -2096,14 +2203,11 @@ bool parseKeyVerdict(const std::string& message, KeyVerdict& out)
     if (kind != "down" && kind != "up")
         return false;
 
-    auto toInt = [](const std::string& field)
-    { return field.empty() ? 0 : std::atoi(field.c_str()); };
-
     out.isDown = kind == "down";
     out.consumed = next() == "1";
-    out.virtualKey = toInt(next());
+    out.virtualKey = Strings::parseIntOr(next(), 0);
 
-    auto mods = toInt(next());
+    auto mods = Strings::parseIntOr(next(), 0);
     out.modifiers = {
         (mods & 1) != 0, (mods & 2) != 0, (mods & 4) != 0, (mods & 8) != 0};
 

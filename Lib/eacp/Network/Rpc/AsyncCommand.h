@@ -2,6 +2,8 @@
 
 #include "../Common.h"
 
+#include <eacp/Core/Threads/Async.h>
+
 #include <Miro/Bridge.h>
 #include <Miro/Reflect.h>
 
@@ -70,11 +72,11 @@ Threads::Async<Miro::Json::Value> runCommand(CommandExecution mode, Invoke invok
     };
 
     if (mode == CommandExecution::WorkerThread)
-        runOnWorkerThread([invoke = std::move(invoke), settle]() mutable
-                          { invoke(settle); });
+        runOnWorkerThread([work = std::move(invoke), settle]() mutable
+                          { work(settle); });
     else
-        Threads::callAsync([invoke = std::move(invoke), settle]() mutable
-                           { invoke(settle); });
+        Threads::callAsync([work = std::move(invoke), settle]() mutable
+                           { work(settle); });
 
     return promise.get();
 }
@@ -82,13 +84,7 @@ Threads::Async<Miro::Json::Value> runCommand(CommandExecution mode, Invoke invok
 // Composes an Async<Json> onto a Miro::Resolve completion: when the work
 // settles (on the main thread) the completion fires with the JSON result
 // or the error message. Transports wire this to their reply delivery.
-inline void resolveWith(Threads::Async<Miro::Json::Value> work,
-                        Miro::Resolve completion)
-{
-    work.then([completion](Miro::Json::Value value) { completion(value, nullptr); },
-              [completion](const std::string& error)
-              { completion(Miro::Json::Value {}, &error); });
-}
+void resolveWith(Threads::Async<Miro::Json::Value> work, Miro::Resolve completion);
 
 // Maps an Async<Json> to a typed Async<Res> by deserializing the JSON
 // through Miro when it resolves. A deserialization failure becomes a

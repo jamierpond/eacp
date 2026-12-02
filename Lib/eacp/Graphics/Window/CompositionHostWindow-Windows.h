@@ -4,18 +4,26 @@
 
 #include "../View/View.h"
 
+#include <ole2.h>
+
 #include <bitset>
+#include <memory>
+#include <optional>
 
 namespace eacp::Graphics
 {
 
-// Maps a content view's root to the HWND hosting it. Both the top-level Window
-// and the child EmbeddedView register through CompositionHostWindow, so a
-// WebView (or any repaint-driven View) nested in either surface can resolve its
-// host HWND. Main-thread only, so no locking is needed.
-void registerContentViewHwnd(View* root, HWND hwnd);
-void unregisterContentViewHwnd(View* root);
+// The HWND hosting the content view `view` belongs to. Both the top-level
+// Window and the child EmbeddedView register their content view through
+// CompositionHostWindow, so a WebView (or any repaint-driven View) nested in
+// either surface can resolve its host HWND. Main-thread only, so no locking is
+// needed.
 HWND findHostHwndForView(View* view);
+
+// Re-applies the cursor of the view under the pointer, when the pointer is over
+// `hwnd` or `hwnd` holds the capture. What View::setMouseCursor calls, so a
+// shape changed from a handler shows without waiting for the next move.
+void refreshHostCursor(HWND hwnd);
 
 // Whether `hwnd` hosts a WindowOptions::transparentBackground surface. Content
 // that composites straight to the screen (a GPUView's swapchain) must respect
@@ -26,6 +34,21 @@ bool isHostWindowTransparent(HWND hwnd);
 // Marks `view` and all its subviews for repaint, e.g. after a DPI change or a
 // rendering-device replacement invalidates every backing surface.
 void repaintViewTree(View* view);
+
+// The OLE side of a file drag, which a View's file-drag calls do not carry: the
+// source's data object, the key state and the effects the source allows.
+struct OleFileDrag
+{
+    IDataObject* data = nullptr;
+    DWORD keyState = 0;
+    DWORD allowedEffects = DROPEFFECT_NONE;
+};
+
+// The OLE drag `hwnd`'s host is routing, for the length of the fileDragEnter,
+// fileDragMove or filesDropped call it is making; empty outside one. A view
+// that hands the drag on to an OLE target of its own reads it here, which is
+// how the WebView gives WebView2 the drag whole.
+OleFileDrag currentOleFileDrag(HWND hwnd);
 
 // The composition-hosted HWND machinery shared by the two Windows surfaces: the
 // top-level Window and the child EmbeddedView. It owns the DesktopWindowTarget,
@@ -69,11 +92,30 @@ struct CompositionHostWindow
     // The lock expresses intent: it engages while the HWND has focus and
     // WM_SETFOCUS / WM_KILLFOCUS re-engage / suspend it.
     void setMouseLocked(bool locked);
-    bool isMouseLocked() const { return mouseLockIntent; }
+
+    // Sets the pointer to the cursor of the view under it. False when there is
+    // nothing to ask or the mouse lock is hiding the pointer.
+    bool applyCursorUnderPointer();
+    void refreshCursor();
+    constexpr bool isMouseLocked() const { return mouseLockIntent; }
 
     // Tears down the visual tree, registry entry, and HWND. Call from the
     // owning surface's destructor.
     void teardown();
+
+    // OS file drags over the HWND, in screen pixels, handed to the deepest
+    // view under the pointer that accepts file drops. Called by the IDropTarget
+    // the host registers for its HWND, with the OLE drag behind each call.
+    bool fileDragOver(const Vector<std::string>& files,
+                      POINT screenPixels,
+                      const OleFileDrag& drag);
+    void fileDragLeave();
+    bool fileDrop(const Vector<std::string>& files,
+                  POINT screenPixels,
+                  const OleFileDrag& drag);
+
+    // See currentOleFileDrag.
+    const OleFileDrag& getRoutedOleFileDrag() const { return routedOleFileDrag; }
 
     // Handles the messages shared by both surfaces (paint, size, mouse buttons,
     // move/drag with capture, wheel, mouse-leave, keyboard). Returns nullopt for
@@ -122,10 +164,20 @@ private:
     POINT clientCenter() const;
     void handleLockedMouseMove(LPARAM lParam);
 
+    void registerFileDrops();
+    void revokeFileDrops();
+    View* fileDropViewAt(Point position) const;
+
+    IDropTarget* fileDropTarget = nullptr;
+    View* fileDragView = nullptr;
+    OleFileDrag routedOleFileDrag;
+
     void fillWindowBackground(HDC dc) const;
     void resizeContentViewToClient();
+    void layOutContentView();
     void ensureMouseLeaveTracking();
     void dispatchMouseToContentView(MouseEvent event);
+    bool dispatchZoomGesture(LPARAM lParam);
 
     POINT toScreenPixels(Point position) const;
     Point fromScreenPixels(POINT screenPixels) const;
@@ -133,6 +185,13 @@ private:
     // Where the held button went down, in screen pixels — see
     // dispatchMouseToContentView for why it is not kept in client points.
     POINT mouseDownScreenPosition {};
+
+    // Where the pointer last was, in points: Windows reports positions, and
+    // MouseEvent::delta is the difference. Empty until the pointer is seen,
+    // and again once it has left, so a return does not report the jump.
+    std::optional<Point> lastPointerPosition;
+
+    double zoomGestureDistance = 0.0;
 
     // The mouse's own movement, which the ordinary pointer messages cannot
     // report: they carry the pointer's position after the system's acceleration
@@ -144,6 +203,10 @@ private:
 
     bool rawMouseRegistered = false;
     Point rawMouseMovement;
+
+    std::shared_ptr<CompositionHostWindow*> lifetime {
+        std::make_shared<CompositionHostWindow*>(this)};
+
     void ensureAllLayersRendered(const View* view, float dpiScale) const;
     void dispatchKeyEvent(UINT msg, WPARAM wParam, LPARAM lParam);
     void synthesizeMouseUpOnCaptureLoss();
@@ -151,6 +214,9 @@ private:
 
     bool mouseLockIntent = false;
     bool mouseLockEngaged = false;
+
+    // The native cursor last handed to SetCursor, kept alive while it shows.
+    std::shared_ptr<void> appliedImageCursor;
 
     // A minimized window is reported to the view tree as hidden, so the restore
     // that follows has to report it visible again. Nothing else distinguishes

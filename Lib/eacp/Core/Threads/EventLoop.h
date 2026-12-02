@@ -34,10 +34,25 @@ void stopEventLoop();
 // statically linked into a dlopen-hosted plugin: the host owns the loop, so
 // call this once on the host's UI thread (creating a Window or EmbeddedView
 // does it implicitly) and the host's own pump then drives this copy's async
-// callbacks and timers. Idempotent. A no-op where the main run loop is a
-// process singleton (macOS/Linux) — there callAsync already reaches the
-// host's loop without any setup.
+// callbacks and timers. Idempotent. A no-op on macOS, where the main run loop
+// is a process singleton and callAsync already reaches the host's loop without
+// any setup; on Linux the loop is per-copy, so this is what makes callAsync
+// reach a pump — a foreign host drives it through
+// getEventLoopFd()/pumpEventLoop() (EventLoop-Linux.h), and under an eacp
+// host this is also where the copy hands that descriptor to the copy running
+// the root loop.
 void attachCurrentThreadAsMain();
+
+// The inverse, for a hosted copy whose image is about to be unloaded (a
+// plug-in's module exit, before the host's FreeLibrary/dlclose). Everything the
+// host's pump could still reach in this image goes: on Windows the message-only
+// window and its class, whose procedure is this copy's code, and the thread
+// timers still registered, whose procedure is too; on Linux the root copy's
+// pointer into this one; everywhere the callAfter scheduler thread, which would
+// otherwise wake into unmapped code, and the callbacks still queued, which
+// nothing could run any more. Idempotent; a later attach starts over. Call it
+// on the thread that attached.
+void detachCurrentThreadAsMain();
 
 // Stops the process's root run loop, provided an eacp copy is running it —
 // any copy: loop ownership is marked in the process environment
@@ -46,12 +61,18 @@ void attachCurrentThreadAsMain();
 // loop (Apps::run<T> detects that case and rides the host's loop). A loop
 // owned by a foreign host (a DAW) carries no marker, so this is a no-op
 // there: that loop is never ours to stop.
+//
+// On Linux the marker carries the address of the root copy's bridge
+// (EACP_ROOT_LOOP_BRIDGE), which is also how a hosted copy's loop
+// descriptor joins the root copy's poll set — so an eacp host pumps a
+// plugin's timers and callbacks without either side knowing the other.
 void stopProcessRootLoop();
 
 // True while a loop is running that work handed to callAsync will reach: this
 // copy's root loop or a nested pump (runEventLoopFor), or another eacp copy's
 // root loop — the EACP_ROOT_LOOP marker crosses images, so a plugin sees its
-// host's loop.
+// host's loop. It answers for the whole process, so a worker asking sees the
+// loop thread's pumps, nested ones included.
 //
 // Ask before deferring anything that must actually run. During app teardown —
 // Apps::run destroys the app once the loop has exited — this is false, and a
@@ -69,25 +90,7 @@ void scheduleStartup(const Callback& func);
 // `timeout` elapses. Returns true if the predicate was met, false on
 // timeout. Must be called on the main thread, and must not be re-entered
 // from inside another event-loop callback.
-template <typename Predicate>
-bool runEventLoopUntil(Predicate ready,
+bool runEventLoopUntil(const std::function<bool()>& ready,
                        Time::MS timeout,
-                       Time::MS slice = Time::MS {20})
-{
-    if (ready())
-        return true;
-
-    auto deadline = Time::Deadline {timeout};
-
-    while (!deadline.expired())
-    {
-        auto remaining = deadline.remaining();
-        runEventLoopFor(slice < remaining ? slice : remaining);
-
-        if (ready())
-            return true;
-    }
-
-    return ready();
-}
+                       Time::MS slice = Time::MS {20});
 } // namespace eacp::Threads

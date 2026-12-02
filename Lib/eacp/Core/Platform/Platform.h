@@ -14,7 +14,8 @@ enum class OS
     MacOS,
     iOS,
     Windows,
-    Linux
+    Linux,
+    Android
 };
 
 // The operating system this binary was built for. The single compile-time
@@ -30,6 +31,8 @@ constexpr OS current()
     return OS::iOS;
 #elif defined(__APPLE__)
     return OS::MacOS;
+#elif defined(__ANDROID__)
+    return OS::Android;
 #elif defined(__linux__)
     return OS::Linux;
 #else
@@ -57,14 +60,27 @@ constexpr bool isWindows()
     return current() == OS::Windows;
 }
 
+constexpr bool isAndroid()
+{
+    return current() == OS::Android;
+}
+
+// Desktop Linux only. Android shares its kernel, its Vulkan backend and its
+// GLSL, and nothing else — not its fonts, its files or its process model — so
+// code that means the backend asks isLinuxFamily().
 constexpr bool isLinux()
 {
     return current() == OS::Linux;
 }
 
-constexpr bool isPosix() // Apple || Linux
+constexpr bool isLinuxFamily() // Linux || Android
 {
-    return isApple() || isLinux();
+    return isLinux() || isAndroid();
+}
+
+constexpr bool isPosix() // Apple || Linux family
+{
+    return isApple() || isLinuxFamily();
 }
 
 constexpr std::string_view name()
@@ -79,13 +95,26 @@ constexpr std::string_view name()
             return "Windows";
         case OS::Linux:
             return "Linux";
+        case OS::Android:
+            return "Android";
     }
     return "Unknown";
 }
 
-// Linkage of this eacp copy: isStandalone when it is compiled into the
-// process executable, isDLL when it lives in a dynamic library (a
-// runtime-loaded plugin). Resolved at runtime from this copy's own image
+// The CPU architecture this binary was built for: "arm64" or "x64".
+constexpr std::string_view architectureName()
+{
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return "arm64";
+#else
+    return "x64";
+#endif
+}
+
+// Role of this eacp copy: isStandalone when it is the application (compiled
+// into the process executable, or into a library the executable claims with
+// Plugins/ClaimCopy.h), isDLL when it is a guest in someone else's process (a
+// plugin). Resolved at runtime from the loaded images
 // (Plugins::isDynamicLibrary), so every statically linked eacp copy in a
 // process answers for itself, and so these cannot be constexpr. Apps::run<T>
 // uses it to decide loop ownership: a DLL app is scheduled onto the host's

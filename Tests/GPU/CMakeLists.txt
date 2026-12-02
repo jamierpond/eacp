@@ -3,10 +3,31 @@
 nano_add_executable(GPUCodegenTests
         SOURCES
             AtomicCodegenTests.cpp
+            AtomicOpsCodegenTests.cpp
+            CompilationInfoTests.cpp
+            ComputeKernelCodegenTests.cpp
+            ControlFlowCodegenTests.cpp
+            Float16CodegenTests.cpp
+            FunctionCodegenTests.cpp
+            FxcOptionTests.cpp
             GroupReductionCodegenTests.cpp
+            InterpolationCodegenTests.cpp
+            OverrideCodegenTests.cpp
+            PrecompiledD3D12Tests.cpp
+            ReflectionCodegenTests.cpp
+            SamplerBindingCodegenTests.cpp
             ShaderCodegenTests.cpp
+            ShaderCompilerTests.cpp
+            ShaderEmissionTests.cpp
             SimdMatrixCodegenTests.cpp
-        TARGETS eacp-gpu-codegen)
+            StageBuiltInCodegenTests.cpp
+            StorageTextureCodegenTests.cpp
+            StructCodegenTests.cpp
+            TextureFunctionCodegenTests.cpp
+            TypesCodegenTests.cpp
+            VertexStatementCodegenTests.cpp
+            WgslBuiltinCodegenTests.cpp
+        TARGETS eacp-gpu-codegen eacp-cpu-compute eacp-shader-compiler)
 
 # With eacp-spirv around, every emitted GLSL source is compiled by glslang too;
 # without it the checks compile to nothing and the string assertions stand alone.
@@ -19,14 +40,39 @@ endfunction()
 
 eacp_enable_glsl_compile_checks(GPUCodegenTests)
 
+# The DXC the build precompiles DXIL with, for the cases that compile DXIL
+# themselves; without it they self-skip.
+function(eacp_enable_test_dxil target)
+    if (WIN32 AND EACP_PRECOMPILE_DXIL AND NOT CMAKE_CROSSCOMPILING)
+        eacp_locate_precompile_dxc(${target} dxc_directory)
+        target_compile_definitions(${target} PRIVATE
+                EACP_TEST_DXC_DIRECTORY="${dxc_directory}")
+    endif ()
+endfunction()
+
+if (WIN32)
+    target_sources(GPUCodegenTests PRIVATE FxcFlagsTests-Windows.cpp)
+    eacp_enable_test_dxil(GPUCodegenTests)
+endif ()
+
+if (MSVC)
+    if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(GPUCodegenTests PRIVATE /clang:-ffp-contract=off)
+    endif ()
+else ()
+    target_compile_options(GPUCodegenTests PRIVATE -ffp-contract=off)
+endif ()
+
 if (NOT EACP_HAS_GPU)
     return ()
 endif ()
 
 # Everything here runs on every backend, drawing included: a scissor or a blend
-# mode has no CPU-side observable. Every case self-skips without a device.
+# mode has no CPU-side observable. Every case self-skips without a device,
+# except for the CPU half of a compute cross-check (CpuCrossCheck.h).
 set(gpu_test_sources
         AdoptedMemoryTests.cpp
+        AtomicOpsDeviceTests.cpp
         AtomicTests.cpp
         BackingScaleTests.cpp
         BaseVertexTests.cpp
@@ -36,69 +82,127 @@ set(gpu_test_sources
         BufferRangeTests.cpp
         CommandBufferTimingTests.cpp
         CommandBufferWaitTests.cpp
+        CompilationInfoDeviceTests.cpp
         CompressedTextureTests.cpp
+        CopyTests.cpp
         ComputeBufferRangeTests.cpp
+        ComputeBufferSlotTests.cpp
         ConcurrentPassTests.cpp
+        ContinuousRenderSwitchTests.cpp
+        ControlFlowDeviceTests.cpp
         CoordinateSpaceTests.cpp
         CubeTextureTests.cpp
         CullModeTests.cpp
         DepthActionTests.cpp
+        DepthBiasTests.cpp
+        DepthClearTests.cpp
         DepthTextureTests.cpp
         DevicePresenceTests.cpp
         Dispatch3DTests.cpp
         ExternalGeometryTests.cpp
+        Float16DeviceTests.cpp
+        FormatTargetTests.cpp
+        TextureFormatTests.cpp
+        DrawableCopyTests.cpp
+        MultiViewFrameTests.cpp
         FrameComputeTests.cpp
+        FrameRedirectTests.cpp
         FrameTimingTests.cpp
+        FragmentBuiltInTests.cpp
+        FunctionDeviceTests.cpp
         GPUSmokeTests.cpp
         GPUSnapshotTests.cpp
         GroupReductionTests.cpp
         HoistingTests.cpp
         IndirectDispatchTests.cpp
+        IndirectDrawTests.cpp
         InPlaceComputeTests.cpp
         InPlaceRecordTests.cpp
+        InterpolationDeviceTests.cpp
         IntrinsicTests.cpp
+        KernelBuiltInDeviceTests.cpp
+        KernelImageTests.cpp
         LargeBufferTests.cpp
         MipmapTests.cpp
         MultiDeviceTests.cpp
         MultisampledTargetTests.cpp
+        MipGenerationTests.cpp
+        MultiTargetTests.cpp
+        OcclusionQueryTests.cpp
+        OverrideDeviceTests.cpp
         PackedBFloat16Tests.cpp
         PackedHalfTests.cpp
         PackedQuantizedTests.cpp
+        PerDeviceTests.cpp
         PipelineStateTests.cpp
+        PrecompiledShaderTests.cpp
         ProgramGraphTests.cpp
+        RecordedCountsTests.cpp
         RenderBufferRangeTests.cpp
         RenderTargetDepthTests.cpp
         RenderTargetTests.cpp
+        SamplerBindingDeviceTests.cpp
+        SamplerTests.cpp
         ScissorTests.cpp
         SelectTests.cpp
         ShaderBlendTests.cpp
         ShaderCompileTests.cpp
+        ShaderWarmUpTests.cpp
+        ShadowSamplingTests.cpp
         SharedMemoryTests.cpp
         SimdMatrixTests.cpp
         SpriteBatchTests.cpp
+        StageBuiltInTests.cpp
         StencilTests.cpp
+        StorageTextureDeviceTests.cpp
         StorePlacementTests.cpp
         StreamedRangeDrawTests.cpp
         StreamingBufferTests.cpp
+        StructDeviceTests.cpp
+        SubresourceTargetTests.cpp
         SuppliedMipChainTests.cpp
         TextureCreationTests.cpp
+        TextureFunctionDeviceTests.cpp
+        TextureLifetimeTests.cpp
         TextureReadTests.cpp
         TextureRegionTests.cpp
+        TextureArrayTests.cpp
         TextureSamplingTests.cpp
         TextureUpdateTests.cpp
         ThreadGroupSizeTests.cpp
         ThreadIndexVectorTests.cpp
+        TypesDeviceTests.cpp
         UIntBufferTests.cpp
         UIntBufferVectorTests.cpp
         UIntScalarTests.cpp
         UIntVectorTests.cpp
+        UnboundBufferSlotTests.cpp
         VertexFormatTests.cpp
+        VertexOnlyPipelineTests.cpp
+        VertexStatementDeviceTests.cpp
+        VertexTextureTests.cpp
         ViewportTests.cpp
+        WgslIntrinsicTests.cpp
         TestMain.cpp)
 
-# The zero-copy CVPixelBuffer wrap test is Metal-only Objective-C++.
+# The zero-copy CVPixelBuffer wrap test and the Metal build-failure policy are
+# Metal-only Objective-C++.
 if (APPLE)
-    list(APPEND gpu_test_sources TextureInteropTests.mm)
+    list(APPEND gpu_test_sources TextureInteropTests.mm MetalErrorsTests.mm)
+
+    if (NOT IOS)
+        list(APPEND gpu_test_sources HiddenWindowTests-macOS.mm)
+    endif ()
+endif ()
+
+# PrecompiledShaderTests' build played in-process: each platform compiles a
+# source to its own backend's binary (PrecompiledTestBlobs.h).
+if (APPLE)
+    list(APPEND gpu_test_sources PrecompiledTestBlobs-Apple.cpp)
+elseif (WIN32)
+    list(APPEND gpu_test_sources PrecompiledTestBlobs-Windows.cpp)
+else ()
+    list(APPEND gpu_test_sources PrecompiledTestBlobs-Linux.cpp)
 endif ()
 
 # The one file that needs a display: a GPUView presenting through a Vulkan
@@ -109,17 +213,70 @@ if (LINUX)
     list(APPEND gpu_test_sources PresentTests-Linux.cpp TextureSettleTests-Linux.cpp)
 endif ()
 
+# GPUView::setTransparent over a child window, read back from the composed
+# desktop. Self-skips without a device or a compositor.
+if (WIN32)
+    list(APPEND gpu_test_sources TransparentViewTests-Windows.cpp)
+endif ()
+
+# A plug-in module unloaded by its host after bringing up the shared devices,
+# with SharedDeviceUnloadFixture and SharedDeviceUnloadHost below.
+if (WIN32)
+    list(APPEND gpu_test_sources SharedDeviceUnloadTests-Windows.cpp)
+endif ()
+
+# The opt-in DXC compile, and EACP_D3D12_DXC=1 in TestMain.cpp, which runs the
+# whole suite under it.
+if (WIN32)
+    list(APPEND gpu_test_sources DxcTests-Windows.cpp)
+endif ()
+
+# Which of the build's DXBC and DXIL a device loads, built by the shader
+# compiler in the case.
+if (WIN32)
+    list(APPEND gpu_test_sources PrecompiledFormatTests-Windows.cpp)
+endif ()
+
+if (WIN32)
+    list(APPEND gpu_test_sources RenderPipelineCacheTests-Windows.cpp
+                                 IntelDirect3D12AdapterTests-Windows.cpp)
+endif ()
+
 # eacp-sprites is linked because CoordinateSpaceTests draws real rects through
 # SpriteRenderer: the y-axis contract it pins is between Rect and the things
 # that draw it, so it cannot be checked without one of them. SpriteBatchTests
 # rides the same path to pin what the renderer's batching may not reorder.
+# eacp-cpu-compute is the other half of CpuCrossCheck.h: the compute suites
+# run each kernel on the CPU too, with or without a device.
 nano_add_executable(GPUTests
         NO_MAIN
         SOURCES
             ${gpu_test_sources}
-        TARGETS eacp-sprites eacp-gpu)
+        TARGETS eacp-sprites eacp-gpu eacp-cpu-compute)
 
 eacp_enable_glsl_compile_checks(GPUTests)
+
+if (WIN32)
+    target_link_libraries(GPUTests PRIVATE eacp-gpu-dxc eacp-shader-compiler)
+    eacp_enable_test_dxil(GPUTests)
+endif ()
+
+# The module has eacp linked in, as a plug-in has; the host links nothing of
+# eacp's, as a DAW or a validator does, and runs in a process of its own so a
+# deadlocked unload ends in a timeout rather than a hung suite.
+if (WIN32)
+    eacp_add_plugin(SharedDeviceUnloadFixture SharedDeviceUnloadFixture-Windows.cpp)
+    target_link_libraries(SharedDeviceUnloadFixture
+            PRIVATE eacp-gpu eacp-gpuwidgets eacp-graphics)
+
+    add_executable(SharedDeviceUnloadHost SharedDeviceUnloadHost-Windows.cpp)
+    set_default_target_setting(SharedDeviceUnloadHost)
+
+    target_compile_definitions(GPUTests PRIVATE
+            EACP_SHARED_DEVICE_UNLOAD_FIXTURE="$<TARGET_FILE:SharedDeviceUnloadFixture>"
+            EACP_SHARED_DEVICE_UNLOAD_HOST="$<TARGET_FILE:SharedDeviceUnloadHost>")
+    add_dependencies(GPUTests SharedDeviceUnloadFixture SharedDeviceUnloadHost)
+endif ()
 
 # TextureSettleTests reads VulkanContext::submissionCount, so this one test
 # target sees the backend eacp-gpu otherwise keeps to itself.
@@ -129,4 +286,25 @@ endif ()
 
 if (APPLE)
     target_link_libraries(GPUTests PRIVATE "-framework CoreVideo")
+endif ()
+
+if (APPLE AND NOT IOS)
+    target_link_libraries(GPUTests PRIVATE "-framework Cocoa")
+endif ()
+
+# The present cases open a window each, and on the X11 lane they share the
+# display with X11WindowTests: no window manager there means the windows
+# overlap at the same place, and the one underneath is sent an Expose that its
+# presenting view answers with a repaint - a frame the case never asked for.
+# The Present group takes the same lock the X11 groups do, which serialises
+# every window-opening group on the lane against every other.
+if (LINUX AND NOT CMAKE_CROSSCOMPILING)
+    set(present_lock_file "${CMAKE_CURRENT_BINARY_DIR}/PresentSerialisation.cmake")
+
+    file(WRITE "${present_lock_file}"
+            "set_tests_properties(Present PROPERTIES\n"
+            "        RESOURCE_LOCK eacp-linux-display)\n")
+
+    set_property(DIRECTORY APPEND PROPERTY
+            TEST_INCLUDE_FILES "${present_lock_file}")
 endif ()

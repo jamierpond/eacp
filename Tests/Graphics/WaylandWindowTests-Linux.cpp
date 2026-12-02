@@ -4,6 +4,7 @@
 #include <eacp/Core/Threads/EventLoop.h>
 #include <eacp/Core/Utils/Environment.h>
 #include <eacp/Graphics/View/View-Linux.h>
+#include <eacp/Graphics/Window/NativeChildSurface.h>
 
 #include <wayland-client.h>
 
@@ -145,7 +146,17 @@ struct PresentingView : View
         record.onFrameDone = [] {};
     }
 
-    bool hasSurface() const { return record.surface != nullptr; }
+    bool hasSurface() const { return record.handle.isValid(); }
+
+    wl_display* getDisplay() const
+    {
+        return static_cast<wl_display*>(record.handle.connection);
+    }
+
+    wl_surface* getSurface() const
+    {
+        return static_cast<wl_surface*>(record.handle.surface);
+    }
 
     ViewSurface& record;
     int available = 0;
@@ -428,7 +439,7 @@ auto tCompositorIsPresentWhenRequired =
     LOG("Wayland compositor: ",
         reachable ? getEnvValue("WAYLAND_DISPLAY") : std::string {"none reached"});
 
-    if (getEnvValue("EACP_REQUIRE_DISPLAY") != "1")
+    if (!getEnvFlag("EACP_REQUIRE_DISPLAY"))
         return;
 
     check(reachable,
@@ -480,8 +491,9 @@ auto tViewSurfaceBecomesAvailable = test("Wayland/viewSurfaceBecomesAvailable") 
 
     check(presenter.available == 1);
     check(presenter.lost == 0);
-    check(presenter.record.display != nullptr);
-    check(presenter.record.surface != nullptr);
+    check(presenter.record.handle.kind == NativeSurfaceHandle::Kind::Wayland);
+    check(presenter.getDisplay() != nullptr);
+    check(presenter.getSurface() != nullptr);
 
     // The contract is that scale and pixel size agree, not their values.
     check(presenter.record.scale > 0.f);
@@ -525,6 +537,32 @@ auto tMovingTheViewResizesItsSurface =
     check(presenter.resized == resizesAfterMove);
 };
 
+// Nothing X11 can be parented into a Wayland surface, so the surface offers no
+// handle rather than one that would not work, and stays safe to lay out.
+auto tNativeChildSurfaceHasNoHandle =
+    test("Wayland/aNativeChildSurfaceHasNoHandle") = []
+{
+    if (!waylandCompositorReachable())
+        return;
+
+    auto host = CompositorWindow {640, 400};
+    auto surface = NativeChildSurface {};
+
+    surface.setBounds({20.f, 30.f, 200.f, 100.f});
+    host.content.addSubview(surface);
+
+    check(surface.getNativeParentHandle() == nullptr);
+
+    surface.setBounds({40.f, 50.f, 300.f, 150.f});
+    surface.setVisible(false);
+    surface.setVisible(true);
+    surface.refreshPlacement();
+
+    check(surface.getNativeParentHandle() == nullptr);
+
+    host.content.removeSubview(surface);
+};
+
 auto tHidingTheViewTakesItsSurfaceAway =
     test("Wayland/hidingTheViewTakesItsSurfaceAway") = []
 {
@@ -545,7 +583,7 @@ auto tHidingTheViewTakesItsSurfaceAway =
 
     check(presenter.lost == 1);
     check(!presenter.hasSurface());
-    check(presenter.record.display == nullptr);
+    check(presenter.getDisplay() == nullptr);
     check(presenter.record.pixelWidth == 0);
     check(presenter.record.pixelHeight == 0);
     check(!presenter.record.frameCallbackPending);
@@ -583,7 +621,7 @@ auto tDestroyingTheWindowTakesTheSurfaceAway =
 
     check(presenter.lost == 1);
     check(!presenter.hasSurface());
-    check(presenter.record.surface == nullptr);
+    check(presenter.getSurface() == nullptr);
 };
 
 auto tPrimaryDisplayReportsTheOutput =
@@ -622,6 +660,77 @@ auto tPrimaryDisplayReportsTheOutput =
     }
 };
 
+// The state follows the compositor's configure, not the request, so each
+// step waits for it. Weston gives a full screen window its output; on a real
+// desktop the compositor may pick another output than the primary one, so
+// the size is only held to the output Scripts/with-weston names.
+auto tFullScreenFillsTheOutputAndComesBack =
+    test("Wayland/fullScreenFillsTheOutputAndComesBack") = []
+{
+    if (!waylandCompositorReachable())
+        return;
+
+    auto host = CompositorWindow {640, 400};
+    host.window->setSize({600.f, 380.f});
+
+    check(host.isUp());
+    check(!host.window->isFullScreen());
+
+    host.window->setFullScreen(true);
+
+    Threads::runEventLoopUntil([&] { return host.window->isFullScreen(); },
+                               waylandTestTimeout);
+
+    check(host.window->isFullScreen(), "the compositor never took it full screen");
+    check(host.content.getBounds().w > 600.f);
+
+    if (const auto expected = waylandWestonOutputSize())
+    {
+        check(host.content.getBounds().w == expected->x);
+        check(host.content.getBounds().h == expected->y);
+        check(host.window->getSize().x == expected->x);
+    }
+
+    host.window->setFullScreen(false);
+
+    Threads::runEventLoopUntil([&] { return !host.window->isFullScreen(); },
+                               waylandTestTimeout);
+
+    check(!host.window->isFullScreen(), "the compositor never let it go");
+
+    // Back to the size it was before, not the output's.
+    check(host.content.getBounds().w == 600.f);
+    check(host.content.getBounds().h == 380.f);
+};
+
+// Asked before there is anything on screen, the request waits for the frame,
+// and the window comes up full screen rather than growing into it.
+auto tFullScreenAskedBeforeTheMapIsKept =
+    test("Wayland/fullScreenAskedBeforeTheMapIsKept") = []
+{
+    if (!waylandCompositorReachable())
+        return;
+
+    auto options = WindowOptions {};
+    options.isPrimary = false;
+
+    auto content = View {};
+    auto window = Window {options};
+
+    window.setFullScreen(true);
+    window.setContentView(content);
+
+    Threads::runEventLoopUntil(
+        [&] { return window.isVisible() && window.isFullScreen(); },
+        waylandTestTimeout);
+
+    check(window.isVisible());
+    check(window.isFullScreen());
+
+    if (const auto expected = waylandWestonOutputSize())
+        check(content.getBounds().w == expected->x);
+};
+
 auto tFrameCallbackArrivesAfterACommit =
     test("Wayland/frameCallbackArrivesAfterACommit") = []
 {
@@ -638,7 +747,7 @@ auto tFrameCallbackArrivesAfterACommit =
                                waylandTestTimeout);
     check(presenter.available == 1);
 
-    auto* shm = waylandTestShm(presenter.record.display);
+    auto* shm = waylandTestShm(presenter.getDisplay());
     check(shm != nullptr);
 
     auto buffer = TestShmBuffer {};
@@ -650,14 +759,14 @@ auto tFrameCallbackArrivesAfterACommit =
     presenter.record.requestFrameCallback();
     check(presenter.record.frameCallbackPending);
 
-    wl_surface_attach(presenter.record.surface, buffer.buffer, 0, 0);
-    wl_surface_damage_buffer(presenter.record.surface,
+    wl_surface_attach(presenter.getSurface(), buffer.buffer, 0, 0);
+    wl_surface_damage_buffer(presenter.getSurface(),
                              0,
                              0,
                              presenter.record.pixelWidth,
                              presenter.record.pixelHeight);
-    wl_surface_commit(presenter.record.surface);
-    wl_display_flush(presenter.record.display);
+    wl_surface_commit(presenter.getSurface());
+    wl_display_flush(presenter.getDisplay());
 
     Threads::runEventLoopUntil([&] { return presenter.frames > 0; },
                                waylandTestTimeout);
@@ -738,6 +847,147 @@ auto tClipboardFilesAreNotText = test("Wayland/clipboardFilesOfferNoText") = []
     check(Clipboard::getText().empty());
 };
 
+namespace
+{
+// A protocol error costs the process its only connection, after which a new
+// window is built with no surface.
+bool waylandConnectionAlive()
+{
+    auto options = WindowOptions {};
+    options.isPrimary = false;
+
+    auto probe = Window {options};
+
+    return probe.getHandle() != nullptr;
+}
+} // namespace
+
+// What a title bar's close does: the window is hidden from inside one of
+// libdecor's own callbacks, here the configure a maximise brings, through the
+// app's resize handler.
+auto tAWindowHiddenFromAConfigureShowsAgain =
+    test("Wayland/aWindowHiddenFromAConfigureShowsAgain") = []
+{
+    if (!waylandCompositorReachable())
+        return;
+
+    auto hideOnResize = false;
+    Window* target = nullptr;
+
+    auto options = WindowOptions {};
+    options.width = 400;
+    options.height = 300;
+    options.title = "eacp Wayland tests";
+    options.isPrimary = false;
+    options.onResize = [&](int, int)
+    {
+        if (!hideOnResize)
+            return;
+
+        hideOnResize = false;
+        target->setVisible(false);
+    };
+
+    auto content = View {};
+    auto window = Window {options};
+    target = &window;
+
+    window.setContentView(content);
+    Threads::runEventLoopUntil([&] { return window.isVisible(); },
+                               waylandTestTimeout);
+
+    hideOnResize = true;
+    window.toggleMaximize();
+
+    Threads::runEventLoopUntil([&] { return !hideOnResize; }, waylandTestTimeout);
+    Threads::runEventLoopFor(Time::MS {200});
+
+    check(!hideOnResize, "the maximise never reached the window");
+    check(!window.isVisible(), "the window hidden from a configure still shows");
+
+    window.setVisible(true);
+    Threads::runEventLoopUntil([&] { return window.isVisible(); },
+                               waylandTestTimeout);
+    Threads::runEventLoopFor(Time::MS {100});
+
+    check(window.isVisible(), "the window did not come back");
+    check(waylandConnectionAlive(), "the compositor dropped the connection");
+};
+
+namespace
+{
+WindowOptions constrainedWindowOptions()
+{
+    auto options = WindowOptions {};
+    options.width = 640;
+    options.height = 480;
+    options.title = "eacp Wayland tests";
+    options.isPrimary = false;
+
+    return options;
+}
+
+void maximiseAndSettle(Window& window)
+{
+    window.toggleMaximize();
+    Threads::runEventLoopFor(Time::MS {300});
+}
+} // namespace
+
+// A maximised window must be exactly the size it is given, which a locked
+// one cannot be: the window does not ask.
+auto tAnAspectLockedWindowDoesNotMaximise =
+    test("Wayland/anAspectLockedWindowDoesNotMaximise") = []
+{
+    if (!waylandCompositorReachable())
+        return;
+
+    auto options = constrainedWindowOptions();
+    options.aspectRatio = Point {4.f, 3.f};
+
+    auto content = View {};
+    auto window = Window {content, options};
+
+    Threads::runEventLoopUntil([&] { return window.isVisible(); },
+                               waylandTestTimeout);
+
+    maximiseAndSettle(window);
+
+    check(window.isVisible());
+    check(waylandConnectionAlive(), "the compositor dropped the connection");
+    check(window.getSize().x == 640.f && window.getSize().y == 480.f);
+};
+
+// The same lock written as a rule of the app's own is only known by asking
+// it: the maximise is asked for, and turned down when the size comes.
+auto tAConstrainedWindowTurnsAMaximiseDown =
+    test("Wayland/aConstrainedWindowTurnsAMaximiseDown") = []
+{
+    if (!waylandCompositorReachable())
+        return;
+
+    auto options = constrainedWindowOptions();
+    options.sizeConstraint = AspectRatioLock {{4.f, 3.f}};
+
+    auto content = View {};
+    auto window = Window {content, options};
+
+    Threads::runEventLoopUntil([&] { return window.isVisible(); },
+                               waylandTestTimeout);
+
+    maximiseAndSettle(window);
+
+    check(window.isVisible());
+    check(waylandConnectionAlive(), "the compositor dropped the connection");
+    check(window.getSize().x == 640.f && window.getSize().y == 480.f);
+
+    // Still a window that maximises nothing and keeps its rule afterwards.
+    window.setSize({800.f, 800.f});
+    Threads::runEventLoopFor(Time::MS {100});
+
+    check(window.getSize().x * 3.f == window.getSize().y * 4.f);
+};
+
 // Last in the file on purpose: the connection it kills is the process's only
 // one, so every case after it in a direct run would find itself headless.
 // ctest gives each case a process of its own, which is where this is honest.
@@ -757,19 +1007,19 @@ auto tLosingTheConnectionUnmapsEverything =
                                waylandTestTimeout);
     check(presenter.available == 1);
 
-    auto* viewporter = waylandTestViewporter(presenter.record.display);
+    auto* viewporter = waylandTestViewporter(presenter.getDisplay());
 
     check(viewporter != nullptr, "the compositor advertised no wp_viewporter");
 
-    wp_viewporter_get_viewport(viewporter, presenter.record.surface);
-    wl_display_flush(presenter.record.display);
+    wp_viewporter_get_viewport(viewporter, presenter.getSurface());
+    wl_display_flush(presenter.getDisplay());
 
     Threads::runEventLoopUntil([&] { return presenter.lost > 0; },
                                waylandTestTimeout);
 
     check(presenter.lost == 1, "onLost never fired when the connection died");
     check(!presenter.hasSurface());
-    check(presenter.record.display == nullptr);
+    check(presenter.getDisplay() == nullptr);
     check(!host.window->isVisible(), "the window still reported itself mapped");
 
     // The process carries on, and what it makes now is what a headless build

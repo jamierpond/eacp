@@ -1,15 +1,17 @@
-#include "../Utils/WinInclude.h"
+#include "../Utils/UniqueHandle-Windows.h"
 
 #include "EventLoop.h"
+#include "CallAfter.h"
+#include "Mutex.h"
+#include "Thread.h"
 #include "ThreadUtils-Windows.h"
 #include "../App/App.h"
 #include "../Plugins/ModuleInfo.h"
 #include "../Utils/Environment.h"
 #include "../Utils/Singleton.h"
+#include "../Utils/Strings.h"
 
 #include <atomic>
-#include <mutex>
-#include <thread>
 #include <tlhelp32.h>
 
 namespace eacp::Threads
@@ -52,17 +54,21 @@ static EventLoopState& getEventLoopState()
 
 static thread_local int runForDepth = 0;
 
+// runForDepth across every thread, so isEventLoopRunning() asked on a worker
+// sees the loop thread's nested pumps, which are what its callAsync reaches.
+static std::atomic<int> runForDepthInProcess {0};
+
 struct PendingCallbacks
 {
     void run()
     {
         // Snap the queue under the lock, then run callbacks outside it
         // so user code can re-enter (e.g. callAsync from inside a
-        // callback won't deadlock on the recursive_mutex but also
+        // callback won't deadlock on the RecursiveMutex but also
         // won't be processed in this pass).
         auto fired = Vector<Callback> {};
         {
-            auto guard = std::lock_guard {mutex};
+            auto guard = ScopedRecursiveLock {mutex};
             fired.assign(pendingCallbacks.begin(), pendingCallbacks.end());
             pendingCallbacks.clear();
         }
@@ -72,11 +78,17 @@ struct PendingCallbacks
 
     void add(const Callback& cb)
     {
-        auto guard = std::lock_guard {mutex};
+        auto guard = ScopedRecursiveLock {mutex};
         pendingCallbacks.add(cb);
     }
 
-    std::recursive_mutex mutex;
+    void clear()
+    {
+        auto guard = ScopedRecursiveLock {mutex};
+        pendingCallbacks.clear();
+    }
+
+    RecursiveMutex mutex;
     Vector<Callback> pendingCallbacks;
 };
 
@@ -99,28 +111,51 @@ static LRESULT CALLBACK messageWindowProc(HWND hwnd,
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+// Every eacp copy in the process posts the same WM_EACP_RUN_PENDING id, so
+// only the thread-message fallback is unambiguously this copy's. One addressed
+// to a window must be dispatched: to this copy's messageWindowProc, or to
+// another copy's (a plugin DLL's) whose callbacks would otherwise never run.
+static bool isRunPendingThreadMessage(const MSG& msg)
+{
+    return msg.message == WM_EACP_RUN_PENDING && msg.hwnd == nullptr;
+}
+
+// The message-only window's class: registered once per copy against this
+// image's HINSTANCE, and unregistered by detachCurrentThreadAsMain, since a class
+// whose procedure lives in an unloaded image would otherwise stay registered
+// under this copy's name and a reloaded copy would dispatch into the old one.
+struct MessageWindowClass
+{
+    std::wstring name =
+        Plugins::getUniqueWindowClassName(L"EACPEventLoopMessageWindow");
+    bool registered = false;
+};
+
+static MessageWindowClass& getMessageWindowClass()
+{
+    return Singleton::get<MessageWindowClass>();
+}
+
 static void ensureMessageWindow()
 {
     if (getEventLoopState().messageWindow.load())
         return;
 
-    static const auto className =
-        Plugins::getUniqueWindowClassName(L"EACPEventLoopMessageWindow");
-    static auto classRegistered = false;
+    auto& windowClass = getMessageWindowClass();
 
-    if (!classRegistered)
+    if (!windowClass.registered)
     {
         auto wc = WNDCLASSEXW {};
         wc.cbSize = sizeof(WNDCLASSEXW);
         wc.lpfnWndProc = messageWindowProc;
         wc.hInstance = (HINSTANCE) Plugins::getCurrentModuleHandle();
-        wc.lpszClassName = className.c_str();
-        classRegistered = RegisterClassExW(&wc) != 0;
+        wc.lpszClassName = windowClass.name.c_str();
+        windowClass.registered = RegisterClassExW(&wc) != 0;
     }
 
     getEventLoopState().messageWindow =
         CreateWindowExW(0,
-                        className.c_str(),
+                        windowClass.name.c_str(),
                         L"",
                         0,
                         0,
@@ -139,6 +174,18 @@ static void destroyMessageWindow()
         DestroyWindow(hwnd);
 }
 
+static void unregisterMessageWindowClass()
+{
+    auto& windowClass = getMessageWindowClass();
+
+    if (!windowClass.registered)
+        return;
+
+    UnregisterClassW(windowClass.name.c_str(),
+                     (HINSTANCE) Plugins::getCurrentModuleHandle());
+    windowClass.registered = false;
+}
+
 // An IDE like CLion, when NOT emulating a terminal, launches the app under a
 // helper process and — on "Stop" — kills that helper rather than the app. That
 // orphans the app: it gets no WM_CLOSE and no console event (a WebView app in
@@ -151,59 +198,113 @@ static void destroyMessageWindow()
 // exits, or even Explorer restarting after a crash, would otherwise take it down.
 static DWORD getParentProcessId()
 {
-    auto snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snapshot == INVALID_HANDLE_VALUE)
+    const auto snapshot =
+        Windows::UniqueHandle {CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)};
+    if (!snapshot)
         return 0;
 
     auto entry = PROCESSENTRY32W {};
     entry.dwSize = sizeof(entry);
     auto self = GetCurrentProcessId();
-    auto parent = DWORD {0};
 
-    if (Process32FirstW(snapshot, &entry))
+    if (Process32FirstW(snapshot.get(), &entry))
         do
         {
             if (entry.th32ProcessID == self)
-            {
-                parent = entry.th32ParentProcessID;
-                break;
-            }
-        } while (Process32NextW(snapshot, &entry));
+                return entry.th32ParentProcessID;
+        } while (Process32NextW(snapshot.get(), &entry));
 
-    CloseHandle(snapshot);
-    return parent;
+    return 0;
 }
 
-static void installParentDeathWatchdog()
+// Same graceful quit the window's close button drives; callAsync posts to the
+// message-only window (thread-safe) so teardown runs on the main thread.
+static void CALLBACK quitOnParentDeath(void*, BOOLEAN)
+{
+    callAsync([] { getEventLoop().quit(); });
+}
+
+// The parent's handle and the thread-pool wait on it. A wait rather than a
+// thread of our own: the loop starts no thread through the C runtime, which a
+// short-lived program built with the static runtime could otherwise leave
+// still starting as it exits, entering the runtime after exit() has shut it
+// down. Both are kept so a detaching copy can take the wait down before its
+// image, which holds the callback, is unmapped.
+struct ParentDeathWatchdog
+{
+    Mutex mutex;
+    HANDLE parent = nullptr;
+    HANDLE wait = nullptr;
+
+    // runFor re-enters initLoopThread on every pass of a nested pump; one
+    // attempt per attach is enough, whether or not it found a parent to watch.
+    bool attempted = false;
+};
+
+static ParentDeathWatchdog& getParentDeathWatchdog()
+{
+    return Singleton::get<ParentDeathWatchdog>();
+}
+
+static void startParentDeathWatchdog(ParentDeathWatchdog& watchdog)
 {
     auto parentPid = getParentProcessId();
     if (parentPid == 0)
         return;
 
-    auto parent = OpenProcess(SYNCHRONIZE, FALSE, parentPid);
+    auto parent = Windows::UniqueHandle {OpenProcess(SYNCHRONIZE, FALSE, parentPid)};
     if (!parent)
         return;
 
     // If the parent has already exited (e.g. a spawn-and-exit launcher), the
     // process the IDE actually tracks is elsewhere — don't watch, or we'd quit a
     // legitimately-running app immediately.
-    if (WaitForSingleObject(parent, 0) != WAIT_TIMEOUT)
-    {
-        CloseHandle(parent);
+    if (WaitForSingleObject(parent.get(), 0) != WAIT_TIMEOUT)
         return;
-    }
 
-    std::thread(
-        [parent]
-        {
-            WaitForSingleObject(parent, INFINITE);
-            CloseHandle(parent);
-            // Same graceful quit the window's close button drives; callAsync
-            // posts to the message-only window (thread-safe) so teardown runs on
-            // the main thread.
-            callAsync([] { getEventLoop().quit(); });
-        })
-        .detach();
+    auto wait = HANDLE {};
+
+    if (!RegisterWaitForSingleObject(&wait,
+                                     parent.get(),
+                                     quitOnParentDeath,
+                                     nullptr,
+                                     INFINITE,
+                                     WT_EXECUTEONLYONCE))
+        return;
+
+    watchdog.parent = parent.release();
+    watchdog.wait = wait;
+}
+
+static void installParentDeathWatchdog()
+{
+    auto& watchdog = getParentDeathWatchdog();
+    auto lock = ScopedLock {watchdog.mutex};
+
+    if (watchdog.attempted)
+        return;
+
+    watchdog.attempted = true;
+    startParentDeathWatchdog(watchdog);
+}
+
+// Blocking: a callback already running finishes before this returns, so none
+// is left in code that is about to be unmapped. A later loop pass watches
+// again.
+static void stopParentDeathWatchdog()
+{
+    auto& watchdog = getParentDeathWatchdog();
+    auto lock = ScopedLock {watchdog.mutex};
+
+    if (watchdog.wait != nullptr)
+        UnregisterWaitEx(watchdog.wait, INVALID_HANDLE_VALUE);
+
+    if (watchdog.parent != nullptr)
+        CloseHandle(watchdog.parent);
+
+    watchdog.wait = nullptr;
+    watchdog.parent = nullptr;
+    watchdog.attempted = false;
 }
 
 namespace
@@ -257,7 +358,7 @@ void EventLoop::run()
         if (result == 0 || result == -1)
             break;
 
-        if (msg.message == WM_EACP_RUN_PENDING)
+        if (isRunPendingThreadMessage(msg))
         {
             getPendingCallbacks().run();
             continue;
@@ -282,7 +383,13 @@ bool EventLoop::runFor(Time::MS timeout)
     initLoopThread();
 
     runForDepth++;
-    auto popDepth = std::shared_ptr<void> {nullptr, [](void*) { runForDepth--; }};
+    runForDepthInProcess++;
+    auto popDepth = std::shared_ptr<void> {nullptr,
+                                           [](void*)
+                                           {
+                                               runForDepth--;
+                                               runForDepthInProcess--;
+                                           }};
 
     auto deadline = Time::Deadline {timeout};
     auto timedOut = false;
@@ -308,7 +415,7 @@ bool EventLoop::runFor(Time::MS timeout)
         }
 
         auto msg = MSG();
-        while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE))
+        while (!deadline.expired() && PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE))
         {
             if (msg.message == WM_QUIT)
             {
@@ -320,7 +427,7 @@ bool EventLoop::runFor(Time::MS timeout)
                 break;
             }
 
-            if (msg.message == WM_EACP_RUN_PENDING)
+            if (isRunPendingThreadMessage(msg))
             {
                 getPendingCallbacks().run();
                 continue;
@@ -353,18 +460,19 @@ void EventLoop::quit()
 
 bool isEventLoopRunning()
 {
-    return runForDepth > 0 || getEnvValue("EACP_ROOT_LOOP") == "1";
+    return runForDepth > 0 || runForDepthInProcess > 0
+           || getEnvFlag("EACP_ROOT_LOOP");
 }
 
 void stopProcessRootLoop()
 {
-    if (getEnvValue("EACP_ROOT_LOOP") != "1")
+    if (!getEnvFlag("EACP_ROOT_LOOP"))
         return;
 
-    auto thread = getEnvValue("EACP_ROOT_LOOP_THREAD");
+    auto thread = Strings::tryParse<DWORD>(getEnvValue("EACP_ROOT_LOOP_THREAD"));
 
-    if (!thread.empty())
-        PostThreadMessageW((DWORD) std::stoul(thread), WM_QUIT, 0, 0);
+    if (thread)
+        PostThreadMessageW(*thread, WM_QUIT, 0, 0);
 }
 
 void EventLoop::call(Callback func)
@@ -426,6 +534,23 @@ void attachCurrentThreadAsMain()
     // Drain anything buffered before the wake channel existed.
     if (auto hwnd = getEventLoopState().messageWindow.load())
         PostMessageW(hwnd, WM_EACP_RUN_PENDING, 0, 0);
+}
+
+// The shutdown callbacks first (app-scoped objects, the shared pool, launched
+// threads), then the scheduler, which none of those threads can now start
+// again, and the parent watch, so nothing of ours posts to the window while it
+// goes; a message already posted to a destroyed window is
+// discarded by the system. The main-thread marker stays: destructors that run
+// while the image unloads still assert they are on it.
+void detachCurrentThreadAsMain()
+{
+    Apps::Detail::runShutdownCallbacks();
+    stopCallAfterScheduler();
+    stopParentDeathWatchdog();
+    stopLiveTimers();
+    destroyMessageWindow();
+    unregisterMessageWindowClass();
+    getPendingCallbacks().clear();
 }
 
 } // namespace eacp::Threads

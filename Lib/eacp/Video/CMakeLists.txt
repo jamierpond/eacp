@@ -7,12 +7,15 @@ target_link_libraries(eacp-video PUBLIC eacp-core eacp-graphics)
 # queueing, playhead-to-frame selection and the playback clock are platform
 # agnostic by design, so only Decoder-* is per-OS.
 target_sources(eacp-video PRIVATE
+        Audio.cpp
         AudioRing.cpp
+        Encoder.cpp
         VideoRecorder.cpp
         SyntheticClip.cpp
         Decode/FrameImage.cpp
         Decode/FrameStream.cpp
         Decode/Player.cpp
+        Decode/VideoFrame.cpp
         Demux/Mp4Demuxer.cpp)
 
 if (APPLE)

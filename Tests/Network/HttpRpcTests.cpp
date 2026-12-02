@@ -2,8 +2,6 @@
 #include <eacp/Network/HTTPRpc/RpcClient.h>
 #include <eacp/Network/HTTPRpc/RpcServer.h>
 
-#include <thread>
-
 using namespace nano;
 using eacp::HTTP::Error;
 using eacp::HTTP::Request;
@@ -14,58 +12,7 @@ namespace Rpc = eacp::HTTP::Rpc;
 
 namespace
 {
-
-// Every server here binds port 0 and reports back what it got. Fixed ports do
-// not survive this suite: NanoTest's CTest discovery runs each case in its own
-// process, so a per-process counter hands every concurrent case the same number,
-// and SO_REUSEADDR lets them all bind it and steal each other's connections.
-std::string baseUrl(int port)
-{
-    return "http://127.0.0.1:" + std::to_string(port);
-}
-
-struct Exchange
-{
-    Response clientResponse;
-    bool completed = false;
-};
-
-void performExchange(eacp::HTTP::Server& server,
-                     const Request& clientRequest,
-                     Exchange& out)
-{
-    auto worker = std::thread();
-
-    auto stopped = eacp::Threads::runEventLoopFor(
-        eacp::Time::MS {5000},
-        [&]
-        {
-            worker = std::thread(
-                [&]
-                {
-                    out.clientResponse = eacp::HTTP::httpRequest(clientRequest);
-                    callAsync([] { stopEventLoop(); });
-                });
-        });
-
-    worker.join();
-    out.completed = stopped;
-    server.stop();
-}
-
-struct GreetRequest
-{
-    std::string name;
-    MIRO_REFLECT(name)
-};
-
-struct GreetResponse
-{
-    std::string greeting;
-    MIRO_REFLECT(greeting)
-};
-
-GreetResponse greet(const GreetRequest& req)
+GreetResponse rpcGreet(const GreetRequest& req)
 {
     if (req.name.empty())
         eacp::HTTP::throwError("name must not be empty");
@@ -85,7 +32,7 @@ auto tRpcDispatchesTypedHandler =
     auto httpServer = eacp::HTTP::Server();
     auto bridge = Miro::Bridge {};
     auto rpc = Rpc::Server {httpServer, bridge};
-    bridge.on<GreetRequest, GreetResponse>("greet", &greet);
+    bridge.on<GreetRequest, GreetResponse>("greet", &rpcGreet);
 
     auto ok = httpServer.listen(0);
     check(ok);
@@ -136,7 +83,7 @@ auto tRpcHttpErrorPropagatesStatus =
     auto httpServer = eacp::HTTP::Server();
     auto bridge = Miro::Bridge {};
     auto rpc = Rpc::Server {httpServer, bridge};
-    bridge.on<GreetRequest, GreetResponse>("greet", &greet);
+    bridge.on<GreetRequest, GreetResponse>("greet", &rpcGreet);
 
     auto ok = httpServer.listen(0);
     check(ok);
@@ -214,12 +161,12 @@ namespace
 template <typename Fn>
 void runWithServer(int port, eacp::HTTP::Server& server, Fn&& clientWork)
 {
-    auto worker = std::thread();
+    auto worker = eacp::Threads::Thread();
     auto stopped = eacp::Threads::runEventLoopFor(
         eacp::Time::MS {5000},
         [&]
         {
-            worker = std::thread(
+            worker.start(
                 [&]
                 {
                     clientWork();
@@ -238,7 +185,7 @@ auto tRpcClientRoundTripsTypedCall = test("HttpRpc/clientRoundTripsTypedCall") =
     auto httpServer = eacp::HTTP::Server();
     auto bridge = Miro::Bridge {};
     auto rpc = Rpc::Server {httpServer, bridge};
-    bridge.on<GreetRequest, GreetResponse>("greet", &greet);
+    bridge.on<GreetRequest, GreetResponse>("greet", &rpcGreet);
     auto ok = httpServer.listen(0);
     check(ok);
 
@@ -263,7 +210,7 @@ auto tRpcClientThrowsOnHandlerError = test("HttpRpc/clientThrowsOnHandlerError")
     auto httpServer = eacp::HTTP::Server();
     auto bridge = Miro::Bridge {};
     auto rpc = Rpc::Server {httpServer, bridge};
-    bridge.on<GreetRequest, GreetResponse>("greet", &greet);
+    bridge.on<GreetRequest, GreetResponse>("greet", &rpcGreet);
     auto ok = httpServer.listen(0);
     check(ok);
 
@@ -330,7 +277,7 @@ auto tRpcAsInvokerWorks = test("HttpRpc/asInvokerProducesUsableInvokeCallable") 
     auto httpServer = eacp::HTTP::Server();
     auto bridge = Miro::Bridge {};
     auto rpc = Rpc::Server {httpServer, bridge};
-    bridge.on<GreetRequest, GreetResponse>("greet", &greet);
+    bridge.on<GreetRequest, GreetResponse>("greet", &rpcGreet);
     auto ok = httpServer.listen(0);
     check(ok);
 
@@ -355,4 +302,151 @@ auto tRpcAsInvokerWorks = test("HttpRpc/asInvokerProducesUsableInvokeCallable") 
                   });
 
     check(out == "Hello, Invoker!");
+};
+
+// ---------- Client timeouts ----------
+
+namespace
+{
+struct CaughtError
+{
+    bool thrown = false;
+    int statusCode = -1;
+    std::string message;
+};
+
+CaughtError greetCatchingError(const Rpc::Client& client)
+{
+    auto caught = CaughtError();
+
+    try
+    {
+        auto payload = Miro::toJSON(GreetRequest {.name = "x"});
+        (void) client.invokeRaw("greet", payload);
+    }
+    catch (const Error& e)
+    {
+        caught.thrown = true;
+        caught.statusCode = e.statusCode;
+        caught.message = e.what();
+    }
+
+    return caught;
+}
+
+bool mentionsATimeout(const std::string& message)
+{
+    return eacp::Strings::toLower(message).find("timed out") != std::string::npos;
+}
+
+GreetResponse slowGreet(const GreetRequest& req)
+{
+    eacp::Time::sleep(eacp::Time::MS {300});
+    return rpcGreet(req);
+}
+
+Rpc::ClientOptions timeoutOf(eacp::Time::MS limit)
+{
+    auto options = Rpc::ClientOptions();
+    options.timeout = limit;
+    return options;
+}
+} // namespace
+
+auto tRpcClientOptionsDefaultToUnset =
+    test("HttpRpc/clientOptionsDefaultToUnset") = []
+{
+    auto options = Rpc::ClientOptions();
+    check(options.timeout.count == 0);
+    check(options.connectTimeout.count == 0);
+    check(options.idleTimeout.count == 0);
+};
+
+auto tRpcClientTimeoutEndsStalledCall =
+    test("HttpRpc/clientTimeoutEndsACallTheServerIsStillWorkingOn") = []
+{
+    auto httpServer = eacp::HTTP::Server(threadPoolOptions());
+    auto bridge = Miro::Bridge {};
+    auto rpc = Rpc::Server {httpServer, bridge};
+    auto stalled = StallGate();
+
+    auto stallThenGreet = [&](const GreetRequest& req)
+    {
+        stalled.wait();
+        return rpcGreet(req);
+    };
+
+    bridge.on<GreetRequest, GreetResponse>("greet", stallThenGreet);
+    check(httpServer.listen(0));
+
+    auto port = httpServer.boundPort();
+    auto caught = CaughtError();
+    auto gaveUpEarly = false;
+
+    runWithServer(port,
+                  httpServer,
+                  [&]
+                  {
+                      auto client = Rpc::Client {baseUrl(port) + "/rpc",
+                                                 timeoutOf(eacp::Time::MS {200})};
+
+                      auto beforeTheServerReplies =
+                          eacp::Time::Deadline {withoutWaitingForTheServer};
+                      caught = greetCatchingError(client);
+                      gaveUpEarly = !beforeTheServerReplies.expired();
+                      stalled.release();
+                  });
+
+    check(caught.thrown);
+    check(gaveUpEarly);
+    check(caught.statusCode == 0);
+    check(mentionsATimeout(caught.message));
+    check(caught.message.find("'greet'") != std::string::npos);
+};
+
+auto tRpcClientGenerousTimeoutCompletes =
+    test("HttpRpc/clientTimeoutLongerThanTheCallStillCompletes") = []
+{
+    auto httpServer = eacp::HTTP::Server(threadPoolOptions());
+    auto bridge = Miro::Bridge {};
+    auto rpc = Rpc::Server {httpServer, bridge};
+
+    bridge.on<GreetRequest, GreetResponse>("greet", &slowGreet);
+    check(httpServer.listen(0));
+
+    auto port = httpServer.boundPort();
+    auto reply = GreetResponse {};
+
+    runWithServer(port,
+                  httpServer,
+                  [&]
+                  {
+                      auto client = Rpc::Client {baseUrl(port) + "/rpc",
+                                                 timeoutOf(eacp::Time::MS {4000})};
+                      reply = client.invoke<GreetResponse>(
+                          "greet", GreetRequest {.name = "Patient"});
+                  });
+
+    check(reply.greeting == "Hello, Patient!");
+};
+
+auto tRpcClientReportsTransportError =
+    test("HttpRpc/clientReportsTheTransportErrorWhenThereIsNoReply") = []
+{
+    auto caught = CaughtError();
+
+    auto callRefusedPort = [&]
+    {
+        auto client = Rpc::Client {"http://127.0.0.1:1/rpc"};
+        caught = greetCatchingError(client);
+    };
+
+    check(runOffTheLoop(callRefusedPort));
+
+    check(caught.thrown);
+    check(caught.statusCode == 0);
+
+    auto prefix = std::string("RPC call 'greet' failed: ");
+    check(caught.message.starts_with(prefix));
+    check(caught.message.size() > prefix.size());
 };

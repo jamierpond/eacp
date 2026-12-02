@@ -3,6 +3,9 @@
 #include "TestAgent.h"
 
 #include "../WebView.h"
+#include "../WebView/JsStringLiteral.h"
+
+#include <eacp/Core/Utils/Strings.h>
 
 #include <filesystem>
 #include <fstream>
@@ -26,53 +29,7 @@ constexpr auto defaultSnapshotSubdir = "test-results/snapshots";
 
 std::string jsStringLiteral(std::string_view value)
 {
-    auto out = std::string {"\""};
-    out.reserve(value.size() + 2);
-
-    for (auto c: value)
-    {
-        switch (c)
-        {
-            case '\\':
-                out += "\\\\";
-                break;
-            case '"':
-                out += "\\\"";
-                break;
-            case '\n':
-                out += "\\n";
-                break;
-            case '\r':
-                out += "\\r";
-                break;
-            case '\t':
-                out += "\\t";
-                break;
-            case '<':
-                out += "\\u003c";
-                break;
-            case '>':
-                out += "\\u003e";
-                break;
-            case '&':
-                out += "\\u0026";
-                break;
-            default:
-                if (static_cast<unsigned char>(c) < 0x20)
-                {
-                    char buf[8];
-                    std::snprintf(buf, sizeof buf, "\\u%04x", c);
-                    out += buf;
-                }
-                else
-                {
-                    out += c;
-                }
-                break;
-        }
-    }
-    out += '"';
-    return out;
+    return Graphics::jsStringLiteral(value, Graphics::JsStringEscaping::HtmlSafe);
 }
 
 // Wraps an arbitrary JS expression so the callback always gets a
@@ -100,8 +57,7 @@ std::string sanitizeSnapshotName(const std::string& name)
     out.reserve(name.size());
     for (auto c: name)
     {
-        auto ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
-                  || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '/'
+        auto ok = Strings::isAsciiAlphanumeric(c) || c == '.' || c == '_' || c == '/'
                   || c == '-';
         out.push_back(ok ? c : '_');
     }

@@ -1,8 +1,9 @@
 #include <eacp/CameraView/CameraView.h>
+#include <eacp/Core/Utils/Strings.h>
 #include <eacp/WebView/WebView.h>
 #include <algorithm>
-
-#include <cstdlib>
+#include <cmath>
+#include <cstdio>
 
 using namespace eacp;
 
@@ -65,13 +66,6 @@ Graphics::Color
     return {r + m, g + m, b + m, alpha};
 }
 
-float parseFloat(const std::string& text, float fallback)
-{
-    char* end = nullptr;
-    auto value = std::strtof(text.c_str(), &end);
-    return end == text.c_str() ? fallback : value;
-}
-
 // The native GPU camera view, with overlay parameters driven live from the web
 // sliders. tint washes the frame like a colour filter; the reticle is an
 // AR-style marker whose size and orbit speed track their sliders. setMirrored
@@ -86,14 +80,14 @@ struct ControlledCameraView final : Cameras::CameraView
             Apps::quit();
     }
 
-    void drawOverlay(Sprites::SpriteRenderer& renderer,
+    void drawOverlay(Sprites::SpriteRenderer& sprites,
                      const Graphics::Rect& imageArea) override
     {
         auto area = (imageArea.w > 0.0f && imageArea.h > 0.0f) ? imageArea
                                                                : getLocalBounds();
 
         if (tintStrength > 0.0f)
-            renderer.fillRect(area, hsvColor(tintHue, 0.85f, 1.0f, tintStrength));
+            sprites.fillRect(area, hsvColor(tintHue, 0.85f, 1.0f, tintStrength));
 
         auto center = area.center();
         auto radius = 0.28f * std::min(area.w, area.h);
@@ -101,17 +95,17 @@ struct ControlledCameraView final : Cameras::CameraView
         auto by = center.y + std::sin(orbitPhase) * radius;
         auto half = reticleSize * 0.5f;
 
-        renderer.drawRect({bx - half, by - half, reticleSize, reticleSize},
-                          {1.0f, 0.85f, 0.2f, 0.95f},
-                          3.0f);
-        renderer.drawLine({bx - half - 6.0f, by},
-                          {bx + half + 6.0f, by},
-                          {1.0f, 1.0f, 1.0f, 0.85f},
-                          1.5f);
-        renderer.drawLine({bx, by - half - 6.0f},
-                          {bx, by + half + 6.0f},
-                          {1.0f, 1.0f, 1.0f, 0.85f},
-                          1.5f);
+        sprites.drawRect({bx - half, by - half, reticleSize, reticleSize},
+                         {1.0f, 0.85f, 0.2f, 0.95f},
+                         3.0f);
+        sprites.drawLine({bx - half - 6.0f, by},
+                         {bx + half + 6.0f, by},
+                         {1.0f, 1.0f, 1.0f, 0.85f},
+                         1.5f);
+        sprites.drawLine({bx, by - half - 6.0f},
+                         {bx, by + half + 6.0f},
+                         {1.0f, 1.0f, 1.0f, 0.85f},
+                         1.5f);
     }
 
     // Written from the web bridge (main thread), read here while rendering.
@@ -211,6 +205,7 @@ Graphics::WebView::Options transparentOptions()
 {
     auto options = Graphics::WebView::Options {};
     options.transparentBackground = true;
+    options.trustedOrigins = {"https://localhost"};
     return options;
 }
 
@@ -239,22 +234,25 @@ struct MixedRoot final : Graphics::View
         controls.addScriptMessageHandler(
             "tintHue",
             [this](const std::string& v)
-            { cameraView.tintHue = parseFloat(v, cameraView.tintHue); });
+            { cameraView.tintHue = Strings::parseFloatOr(v, cameraView.tintHue); });
 
         controls.addScriptMessageHandler(
             "tintStrength",
             [this](const std::string& v)
-            { cameraView.tintStrength = parseFloat(v, 0.0f) / 100.0f; });
+            { cameraView.tintStrength = Strings::parseFloatOr(v) / 100.0f; });
 
-        controls.addScriptMessageHandler(
-            "reticleSize",
-            [this](const std::string& v)
-            { cameraView.reticleSize = parseFloat(v, cameraView.reticleSize); });
+        controls.addScriptMessageHandler("reticleSize",
+                                         [this](const std::string& v)
+                                         {
+                                             cameraView.reticleSize =
+                                                 Strings::parseFloatOr(
+                                                     v, cameraView.reticleSize);
+                                         });
 
         controls.addScriptMessageHandler(
             "orbitSpeed",
             [this](const std::string& v)
-            { cameraView.orbitSpeed = parseFloat(v, 0.0f) / 100.0f; });
+            { cameraView.orbitSpeed = Strings::parseFloatOr(v) / 100.0f; });
 
         controls.addScriptMessageHandler("mirror",
                                          [this](const std::string& v)
@@ -272,7 +270,7 @@ struct MixedViewsApp
     MixedViewsApp()
     {
         root.cameraView.autoQuitSeconds =
-            std::atof(getEnvValue("EACP_DEMO_AUTOQUIT_SECONDS").c_str());
+            Strings::parseOr(getEnvValue("EACP_DEMO_AUTOQUIT_SECONDS"), 0.0);
 
         root.cameraView.attach(camera);
         beginCapture();

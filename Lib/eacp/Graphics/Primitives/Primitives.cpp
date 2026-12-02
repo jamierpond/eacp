@@ -3,217 +3,119 @@
 
 namespace eacp::Graphics
 {
-Point::Point(float xToUse, float yToUse)
-    : x(xToUse)
-    , y(yToUse)
-{
-}
-
-float Point::length() const
-{
-    return std::sqrt(x * x + y * y);
-}
-
-float Point::distanceTo(const Point& other) const
-{
-    return (*this - other).length();
-}
-
-Point Point::normalized() const
-{
-    auto len = length();
-    if (len == 0.f)
-        return {0.f, 0.f};
-    return {x / len, y / len};
-}
-
-Rect::Rect(float xToUse, float yToUse, float wToUse, float hToUse)
-    : x(xToUse)
-    , y(yToUse)
-    , w(wToUse)
-    , h(hToUse)
-{
-}
-
-Rect Rect::getRelative(const Rect& ratio) const
-{
-    return {x + (w * ratio.x), y + (h * ratio.y), w * ratio.w, h * ratio.h};
-}
-
-Point Rect::getRelativePoint(const Point& point) const
-{
-    return {(point.x - x) / w, (point.y - y) / h};
-}
-
-bool Rect::contains(const Point& point) const
-{
-    return point.x >= x && point.x < x + w && point.y >= y && point.y < y + h;
-}
-
-bool Rect::isEmpty() const
-{
-    return w <= 0.f || h <= 0.f;
-}
-
-bool Rect::intersects(const Rect& other) const
-{
-    return !isEmpty() && !other.isEmpty() && x < other.right() && other.x < right()
-           && y < other.bottom() && other.y < bottom();
-}
-
-Rect Rect::intersection(const Rect& other) const
-{
-    const auto newX = std::max(x, other.x);
-    const auto newY = std::max(y, other.y);
-    const auto newRight = std::min(right(), other.right());
-    const auto newBottom = std::min(bottom(), other.bottom());
-
-    // Disjoint rects give a negative extent here. Collapsed to zero so the
-    // result is an ordinary empty rect rather than one that draws inside out.
-    return {
-        newX, newY, std::max(newRight - newX, 0.f), std::max(newBottom - newY, 0.f)};
-}
-
-Rect Rect::inset(float amount) const
-{
-    return {x + amount, y + amount, w - amount * 2, h - amount * 2};
-}
-
-Rect Rect::inset(float horizontal, float vertical) const
-{
-    return {x + horizontal, y + vertical, w - horizontal * 2, h - vertical * 2};
-}
-
-Rect Rect::inset(const Insets& insets) const
-{
-    return {x + insets.left,
-            y + insets.top,
-            w - insets.left - insets.right,
-            h - insets.top - insets.bottom};
-}
-
-Point Insets::size() const
-{
-    return {left + right, top + bottom};
-}
-
-Rect Rect::withX(float newX) const
-{
-    return {newX, y, w, h};
-}
-
-Rect Rect::withY(float newY) const
-{
-    return {x, newY, w, h};
-}
-
-Rect Rect::withWidth(float newW) const
-{
-    return {x, y, newW, h};
-}
-
-Rect Rect::withHeight(float newH) const
-{
-    return {x, y, w, newH};
-}
-
-Rect Rect::withPosition(float newX, float newY) const
-{
-    return {newX, newY, w, h};
-}
-
-Rect Rect::withSize(float newW, float newH) const
-{
-    return {x, y, newW, newH};
-}
-
-Rect Rect::fromLeft(float width, float margin) const
-{
-    return {x + margin, y, width, h};
-}
-
-Rect Rect::fromRight(float width, float margin) const
-{
-    return {x + w - width - margin, y, width, h};
-}
-
-Rect Rect::fromTop(float height, float margin) const
-{
-    return {x, y + margin, w, height};
-}
-
-Rect Rect::fromBottom(float height, float margin) const
-{
-    return {x, y + h - height - margin, w, height};
-}
-
-Rect Rect::removeFromLeft(float amount)
-{
-    auto removed = Rect {x, y, amount, h};
-    x += amount;
-    w -= amount;
-    return removed;
-}
-
-Rect Rect::removeFromRight(float amount)
-{
-    w -= amount;
-    return {x + w, y, amount, h};
-}
-
-Rect Rect::removeFromTop(float amount)
-{
-    auto removed = Rect {x, y, w, amount};
-    y += amount;
-    h -= amount;
-    return removed;
-}
-
-Rect Rect::removeFromBottom(float amount)
-{
-    h -= amount;
-    return {x, y + h, w, amount};
-}
-
-Point Rect::center() const
-{
-    return {x + w / 2.f, y + h / 2.f};
-}
-
-float Rect::left() const
-{
-    return x;
-}
-
-float Rect::right() const
-{
-    return x + w;
-}
-
-float Rect::top() const
-{
-    return y;
-}
-
-float Rect::bottom() const
-{
-    return y + h;
-}
-
 float clampedCornerRadius(const Rect& rect, float radius)
 {
     auto largestFittingRadius = std::max(std::min(rect.w, rect.h) / 2.f, 0.f);
     return std::clamp(radius, 0.f, largestFittingRadius);
 }
 
-Point operator+(const Point& a, const Point& b)
+namespace
 {
-    return {a.x + b.x, a.y + b.y};
+std::uint32_t colorChannelToByte(float channel)
+{
+    return static_cast<std::uint32_t>(std::clamp(channel, 0.f, 1.f) * 255.f + 0.5f);
+}
+} // namespace
+
+Color Color::white(float alpha)
+{
+    return {1.f, 1.f, 1.f, alpha};
 }
 
-Point operator-(const Point& a, const Point& b)
+Color Color::black(float alpha)
 {
-    return {a.x - b.x, a.y - b.y};
+    return {0.f, 0.f, 0.f, alpha};
+}
+
+Color Color::transparent()
+{
+    return {0.f, 0.f, 0.f, 0.f};
+}
+
+Color Color::red(float alpha)
+{
+    return {1.f, 0.f, 0.f, alpha};
+}
+
+Color Color::green(float alpha)
+{
+    return {0.f, 1.f, 0.f, alpha};
+}
+
+Color Color::blue(float alpha)
+{
+    return {0.f, 0.f, 1.f, alpha};
+}
+
+Color Color::yellow(float alpha)
+{
+    return {1.f, 1.f, 0.f, alpha};
+}
+
+Color Color::cyan(float alpha)
+{
+    return {0.f, 1.f, 1.f, alpha};
+}
+
+Color Color::magenta(float alpha)
+{
+    return {1.f, 0.f, 1.f, alpha};
+}
+
+Color Color::fromRGBA8(std::uint8_t red8,
+                       std::uint8_t green8,
+                       std::uint8_t blue8,
+                       std::uint8_t alpha8)
+{
+    return {static_cast<float>(red8) / 255.f,
+            static_cast<float>(green8) / 255.f,
+            static_cast<float>(blue8) / 255.f,
+            static_cast<float>(alpha8) / 255.f};
+}
+
+Color Color::fromARGB(std::uint32_t argb)
+{
+    return fromRGBA8(static_cast<std::uint8_t>((argb >> 16) & 0xff),
+                     static_cast<std::uint8_t>((argb >> 8) & 0xff),
+                     static_cast<std::uint8_t>(argb & 0xff),
+                     static_cast<std::uint8_t>((argb >> 24) & 0xff));
+}
+
+Color Color::fromRGB(std::uint32_t rgb, float alpha)
+{
+    return fromARGB(rgb | 0xff000000u).withAlpha(alpha);
+}
+
+std::uint32_t Color::toARGB() const
+{
+    return (colorChannelToByte(a) << 24) | (colorChannelToByte(r) << 16)
+           | (colorChannelToByte(g) << 8) | colorChannelToByte(b);
+}
+
+Color Color::interpolatedWith(const Color& other, float proportion) const
+{
+    auto t = std::clamp(proportion, 0.f, 1.f);
+
+    return {r + (other.r - r) * t,
+            g + (other.g - g) * t,
+            b + (other.b - b) * t,
+            a + (other.a - a) * t};
+}
+
+Color Color::brighter(float amount) const
+{
+    return {std::min(r + amount, 1.f),
+            std::min(g + amount, 1.f),
+            std::min(b + amount, 1.f),
+            a};
+}
+
+Color Color::darker(float amount) const
+{
+    return {std::max(r - amount, 0.f),
+            std::max(g - amount, 0.f),
+            std::max(b - amount, 0.f),
+            a};
 }
 
 LinearGradient::LinearGradient(Point startToUse,

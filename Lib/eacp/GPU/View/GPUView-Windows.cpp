@@ -7,10 +7,10 @@
 #include "../Windows/D3D12Types.h"
 
 #include <eacp/Core/Utils/Singleton.h>
+#include <eacp/Core/Utils/UniqueHandle-Windows.h>
 #include <eacp/Graphics/Image/Image.h>
 
 #include <algorithm>
-#include <cstdio>
 #include <cmath>
 #include <unordered_set>
 
@@ -108,24 +108,12 @@ struct GPUView::Native : DeviceResourceHolder
     // resources rebuild through the view's onDeviceRestored hook.
     void recreateDeviceResources() override
     {
-        for (auto& buffer: backBuffers)
-            buffer = nullptr;
+        releaseSwapChain();
 
         msaaTexture = nullptr;
         depthTexture = nullptr;
         rtvHeap = nullptr;
         dsvHeap = nullptr;
-        if (frameLatencyWaitable != nullptr)
-        {
-            CloseHandle(frameLatencyWaitable);
-            frameLatencyWaitable = nullptr;
-        }
-
-        swapChain = nullptr;
-        frameFences.fill(0);
-
-        if (spriteVisual)
-            spriteVisual->SetContent(nullptr);
 
         // The DComp device is replaced along with the rendering device, so
         // re-acquire it and rebuild the visual before the swapchain reattaches.
@@ -146,8 +134,42 @@ struct GPUView::Native : DeviceResourceHolder
         if (device != nullptr)
             updateSize();
 
+        view.deviceRestored();
         view.onDeviceRestored();
         view.repaint();
+    }
+
+    void releaseSwapChain()
+    {
+        for (auto& buffer: backBuffers)
+            buffer = nullptr;
+
+        frameLatencyWaitable.reset();
+        swapChain = nullptr;
+        frameFences.fill(0);
+
+        if (spriteVisual)
+            spriteVisual->SetContent(nullptr);
+    }
+
+    // A swapchain's alpha mode is fixed when it is created, so changing it
+    // means a new one at the same size.
+    void rebuildSwapChain()
+    {
+        if (!swapChain)
+            return;
+
+        getD3D12Context(Device::shared()).waitIdle();
+        releaseSwapChain();
+        createSwapChain();
+        view.repaint();
+    }
+
+    bool composesAlpha() const
+    {
+        return transparent
+               || Graphics::isHostWindowTransparent(
+                   Graphics::findHostHwndForView(&view));
     }
 
     static float dpiScale() { return static_cast<float>(GetDpiForSystem()) / 96.f; }
@@ -211,14 +233,12 @@ struct GPUView::Native : DeviceResourceHolder
         descriptor.BufferCount = bufferCount;
         descriptor.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
 
-        // In a transparentBackground window the swapchain composites straight
-        // to the screen, so its alpha must reach DWM — IGNORE would fill the
-        // window with an opaque black box. Opaque windows keep IGNORE: their
-        // GPU content never meant its alpha for the desktop behind the window.
+        // IGNORE is a solid rectangle whatever the pass cleared to. A view that
+        // asked to be transparent, or one in a transparentBackground window,
+        // needs its alpha to reach DWM instead — there IGNORE would be an
+        // opaque black box over whatever is behind it.
         descriptor.AlphaMode =
-            Graphics::isHostWindowTransparent(Graphics::findHostHwndForView(&view))
-                ? DXGI_ALPHA_MODE_PREMULTIPLIED
-                : DXGI_ALPHA_MODE_IGNORE;
+            composesAlpha() ? DXGI_ALPHA_MODE_PREMULTIPLIED : DXGI_ALPHA_MODE_IGNORE;
 
         // A waitable swapchain is what makes the present queue's depth ours to
         // choose. Without it DXGI queues up to three frames of its own accord,
@@ -238,7 +258,7 @@ struct GPUView::Native : DeviceResourceHolder
             return;
 
         applyFrameLatency();
-        frameLatencyWaitable = swapChain->GetFrameLatencyWaitableObject();
+        frameLatencyWaitable.reset(swapChain->GetFrameLatencyWaitableObject());
 
         attachSwapChainToVisual();
         createDescriptorHeaps();
@@ -442,20 +462,61 @@ struct GPUView::Native : DeviceResourceHolder
 
     void render()
     {
+        render([this](Frame& frame) { view.render(frame); });
+    }
+
+    // Holds the view's rendering latch for one frame and settles that frame's
+    // bookkeeping however it ends. A draw that throws still unwinds through
+    // ~Frame, which submits what was recorded and presents it, so the frame did
+    // take this back buffer and the frame-latency credit waited for: the
+    // buffer's fence is recorded as for any other frame, and DXGI returns the
+    // credit when that present retires, as it does for every frame. Handing the
+    // credit back here instead would let the CPU run one frame further ahead
+    // than the swapchain allows, and leaving the fence stale would let the next
+    // frame on this buffer start without waiting for the thrown one.
+    struct FrameInFlight
+    {
+        FrameInFlight(Native& nativeToUse, D3D12Context& contextToUse, UINT index)
+            : native(nativeToUse)
+            , context(contextToUse)
+            , bufferIndex(index)
+        {
+            native.rendering = true;
+        }
+
+        ~FrameInFlight()
+        {
+            native.frameFences[bufferIndex] = context.lastSubmitted();
+            native.rendering = false;
+        }
+
+        FrameInFlight(const FrameInFlight&) = delete;
+        FrameInFlight& operator=(const FrameInFlight&) = delete;
+
+        Native& native;
+        D3D12Context& context;
+        UINT bufferIndex;
+    };
+
+    // Not re-entrant on one view: a frame nested in this view's own would wait
+    // on the back buffer it is still drawing.
+    bool render(const std::function<void(Frame&)>& draw)
+    {
         auto& context = getD3D12Context(Device::shared());
 
-        if (!swapChain || !context.isValid() || width == 0 || height == 0)
-            return;
+        if (rendering || !swapChain || !context.isValid() || width == 0
+            || height == 0)
+            return false;
 
         // Blocks until the swapchain is ready for another frame, so the CPU
         // runs no further ahead of the display than it was told it may.
-        if (frameLatencyWaitable != nullptr)
-            WaitForSingleObjectEx(frameLatencyWaitable, 1000, TRUE);
+        if (frameLatencyWaitable)
+            WaitForSingleObjectEx(frameLatencyWaitable.get(), 1000, TRUE);
 
         auto index = swapChain->GetCurrentBackBufferIndex();
 
         if (index >= bufferCount || backBuffers[index] == nullptr)
-            return;
+            return false;
 
         // Block until the GPU released this buffer's previous frame, keeping
         // at most one frame in flight per buffer.
@@ -487,16 +548,18 @@ struct GPUView::Native : DeviceResourceHolder
         }
 
         {
+            auto inFlight = FrameInFlight {*this, context, index};
+
             auto frame = Frame(Device::shared(),
                                &drawable,
                                useMsaa ? &msaa : nullptr,
                                useDepth ? &depth : nullptr,
                                dpiScale());
-            view.render(frame);
+            draw(frame);
         }
 
-        frameFences[index] = context.lastSubmitted();
         checkDeviceRemoved();
+        return true;
     }
 
     void checkDeviceRemoved()
@@ -522,11 +585,8 @@ struct GPUView::Native : DeviceResourceHolder
         {
             reported = true;
 
-            char code[16] = {};
-            std::snprintf(
-                code, sizeof(code), "0x%08lX", static_cast<unsigned long>(reason));
-
-            LOG("GPUView: the D3D12 device was removed, reason ", code);
+            LOGF("GPUView: the D3D12 device was removed, reason 0x{:08X}",
+                 static_cast<unsigned long>(reason));
         }
 
         // Recovery rebuilds this view's swapchain, so run it from a fresh
@@ -567,9 +627,15 @@ struct GPUView::Native : DeviceResourceHolder
     // Two by default, so a hand is answered a refresh sooner than DXGI's own
     // three would allow. See GPUView::setFramesInFlight.
     int framesInFlight = 2;
-    HANDLE frameLatencyWaitable = nullptr;
+    Windows::UniqueHandle frameLatencyWaitable;
 
     bool continuous = false;
+
+    // Recorded for hasReadableDrawable: a back buffer is a copy source as it
+    // is, so nothing on this backend changes with it.
+    bool readableDrawable = false;
+    bool rendering = false;
+    bool transparent = false;
     bool depthEnabled = false;
     bool stencilEnabled = false;
     UINT width = 0;
@@ -666,6 +732,30 @@ bool GPUView::isContinuous() const
     return impl->continuous;
 }
 
+void GPUView::setReadableDrawable(bool readable)
+{
+    impl->readableDrawable = readable;
+}
+
+bool GPUView::hasReadableDrawable() const
+{
+    return impl->readableDrawable;
+}
+
+void GPUView::setTransparent(bool shouldBeTransparent)
+{
+    if (impl->transparent == shouldBeTransparent)
+        return;
+
+    impl->transparent = shouldBeTransparent;
+    impl->rebuildSwapChain();
+}
+
+bool GPUView::isTransparent() const
+{
+    return impl->transparent;
+}
+
 void GPUView::setMaxFps(int fps)
 {
     impl->maxFps = fps;
@@ -725,6 +815,11 @@ void GPUView::paint(Graphics::Context& context)
 void GPUView::renderNow()
 {
     impl->render();
+}
+
+bool GPUView::renderFrame(const std::function<void(Frame&)>& draw)
+{
+    return impl->render(draw);
 }
 
 namespace

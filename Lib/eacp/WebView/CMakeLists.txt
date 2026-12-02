@@ -1,8 +1,5 @@
 include(FetchContent)
 
-find_package(ResEmbed REQUIRED)
-find_package(Miro REQUIRED)
-
 # The page bridge, over a ScriptHost rather than over a WebView: the shim, the
 # wire format, the Miro command table and the EACP_STATE binders. It touches no
 # native web runtime — no WebKit, no WebView2 — so a host that runs scripts
@@ -20,6 +17,8 @@ target_link_libraries(eacp-webview-bridge PUBLIC
 
 target_sources(eacp-webview-bridge PRIVATE
         WebView/Bridge.cpp
+        WebView/JsStringLiteral.cpp
+        WebView/ScriptHost.cpp
         WebView/StateBridge.cpp)
 
 # The bridge's own page script, embedded for
@@ -35,6 +34,52 @@ res_embed_add(eacp-webview-bridge
 set_default_target_setting(eacp-webview-bridge)
 eacp_enable_unity_build(eacp-webview-bridge)
 add_ide_sources(eacp-webview-bridge)
+
+# The Linux WebView's engine layer, the part with no WebKit in it: the
+# commands and events between the WebView front and a WebKit engine, their
+# frame encoding, and the adapter that speaks them to a helper process over
+# a socket. Built on every Linux lane, whether or not a WebKit is installed,
+# so the protocol is tested where no WebView builds (WebEngineProtocolTests).
+if (LINUX)
+    add_library(eacp-webkit-protocol STATIC)
+
+    target_link_libraries(eacp-webkit-protocol PUBLIC eacp-core Miro)
+
+    target_sources(eacp-webkit-protocol PRIVATE
+            WebView/Engine/Protocol.cpp
+            WebView/Engine/RemoteEngine-Linux.cpp)
+
+    set_default_target_setting(eacp-webkit-protocol)
+    eacp_enable_unity_build(eacp-webkit-protocol)
+    add_ide_sources(eacp-webkit-protocol)
+
+    # The same WebKitEngine source the WPE backend runs in process, built
+    # against WebKitGTK 4.1, and eacp-webkit-helper, the process it runs in
+    # for the GTK backend: GTK and WebKitGTK are linked by the helper and by
+    # nothing else, so no eacp library or app brings GTK into its process.
+    # Built wherever webkit2gtk-4.1 is installed, whichever backend
+    # eacp-webview uses.
+    include(FindWebKitGTK)
+
+    if (EACP_WEBKITGTK_FOUND)
+        add_library(eacp-webkit-engine-gtk STATIC
+                WebView/Engine/WebKitEngine-Linux.cpp)
+
+        target_compile_definitions(eacp-webkit-engine-gtk PRIVATE EACP_WEBKIT_GTK=1)
+        target_link_libraries(eacp-webkit-engine-gtk
+                PUBLIC eacp-webkit-protocol
+                PRIVATE eacp-webkitgtk)
+
+        set_default_target_setting(eacp-webkit-engine-gtk)
+        add_ide_sources(eacp-webkit-engine-gtk)
+
+        add_executable(eacp-webkit-helper WebView/Engine/WebKitHelper-Linux.cpp)
+        target_link_libraries(eacp-webkit-helper PRIVATE
+                eacp-webkit-engine-gtk eacp-webkitgtk)
+        set_default_target_setting(eacp-webkit-helper)
+        add_ide_sources(eacp-webkit-helper)
+    endif ()
+endif ()
 
 if (NOT EACP_HAS_WEBVIEW)
     return ()
@@ -70,7 +115,8 @@ endif ()
 target_sources(eacp-webview PRIVATE
         WebView/WebView-Shared.cpp
         WebView/DevServerProbe.cpp
-        WebView/MenuHelpers.cpp)
+        WebView/MenuHelpers.cpp
+        WebView/MessageOrigin.cpp)
 
 # Page-side scripts, embedded for ResEmbed::get("<name>.js", "EacpWebView").
 res_embed_add(eacp-webview
@@ -82,8 +128,7 @@ res_embed_add(eacp-webview
 
 if (APPLE)
     target_sources(eacp-webview PRIVATE
-            WebView/WebView.mm
-            WebView/DevServerProbe-Posix.cpp)
+            WebView/WebView.mm)
     target_link_libraries(eacp-webview PRIVATE
             "-framework Foundation"
             "-framework WebKit")
@@ -104,16 +149,64 @@ if (APPLE)
 elseif (WIN32)
     target_sources(eacp-webview PRIVATE
             WebView/WebView-Windows.cpp
-            WebView/DevServerProbe-Windows.cpp)
+            WebView/FileDrag-Windows.cpp)
 
     find_package(WebView2 REQUIRED)
 
     target_link_libraries(eacp-webview PRIVATE
             WebView2::WebView2
-            ws2_32
             shlwapi)
-else ()
-    target_sources(eacp-webview PRIVATE WebView/DevServerProbe-Posix.cpp)
+elseif (LINUX AND EACP_LINUX_WEBVIEW STREQUAL "gtk")
+    # WebView-Linux.cpp is the engine-agnostic front; GtkBackend-Linux.cpp
+    # makes its engine (a RemoteEngine speaking to eacp-webkit-helper) and its
+    # surface (a NativeChildSurface the helper's GtkPlug embeds into). No GLib
+    # here: that is all the helper's.
+    target_sources(eacp-webview PRIVATE
+            WebView/GtkBackend-Linux.cpp
+            WebView/WebView-Linux.cpp)
+    target_link_libraries(eacp-webview PRIVATE eacp-webkit-protocol)
+
+    # The helper is found beside the module that runs the WebView, and in a
+    # build tree where it was built, so a test or an example runs without
+    # copying it anywhere.
+    add_dependencies(eacp-webview eacp-webkit-helper)
+    set_source_files_properties(WebView/GtkBackend-Linux.cpp PROPERTIES
+            COMPILE_DEFINITIONS
+            "EACP_WEBKIT_HELPER_BUILD_PATH=\"$<TARGET_FILE:eacp-webkit-helper>\"")
+
+    # GtkBackend-Linux.cpp registers the X11 preference when the program
+    # starts and nothing calls into it, so every link of eacp-webview keeps it.
+    target_link_options(eacp-webview INTERFACE
+            "LINKER:--undefined=eacpWebViewLinuxPrefersX11")
+elseif (LINUX)
+    # WebView-Linux.cpp is the engine-agnostic front; WpeBackend-Linux.cpp
+    # makes its engine (InProcessEngine over WebKitEngine, built against WPE
+    # here) and its surface.
+    set(eacp_webview_gobject_sources
+            WebView/Engine/WebKitEngine-Linux.cpp
+            WebView/GLibPump-Linux.cpp
+            WebView/WpeBackend-Linux.cpp
+            WebView/WpeFrame-Linux.cpp
+            WebView/WpePlatform-Linux.cpp)
+
+    # The page reaches the screen through a GPUView child (WebViewSurface),
+    # so the Vulkan swapchain stays the GPU module's alone.
+    target_sources(eacp-webview PRIVATE
+            ${eacp_webview_gobject_sources}
+            WebView/Engine/InProcessEngine-Linux.cpp
+            WebView/WebView-Linux.cpp
+            WebView/WebViewSurface-Linux.cpp)
+    target_link_libraries(eacp-webview PRIVATE eacp-wpe eacp-gpu eacp-webkit-protocol)
+
+    # Which WebKit WebKitCompat-Linux.h compiles the engine against. A target
+    # definition rather than a source property, because source properties are
+    # per directory and eacp-webkit-engine-gtk builds the same file as GTK.
+    target_compile_definitions(eacp-webview PRIVATE EACP_WEBKIT_WPE=1)
+
+    # GLib's and WebKit's headers define macros and G_DEFINE_TYPE statics that
+    # would leak into whatever shares a unity batch with them.
+    set_source_files_properties(${eacp_webview_gobject_sources}
+            PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 endif ()
 
 set_default_target_setting(eacp-webview)
@@ -139,6 +232,6 @@ if (NOT CMAKE_CROSSCOMPILING)
 endif ()
 
 # In-process test driver — links the app's MyApp into a NanoTest
-# binary and drives the WebView directly. Self-gates to Apple-not-iOS
-# + Windows; iOS / Linux are no-ops.
+# binary and drives the WebView directly. Self-gates to Apple-not-iOS,
+# Windows and Linux; iOS is a no-op.
 add_subdirectory(Test)

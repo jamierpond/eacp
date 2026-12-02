@@ -1,19 +1,195 @@
 #include "SVGComponent.h"
 
+#include "NumberReader.h"
 #include "SVGAttributes.h"
+#include "SVGClip.h"
 #include "SVGGeometry.h"
 #include "SVGGradient.h"
 #include "SVGPathParser.h"
 
+#include <eacp/Core/Utils/Base64.h>
+#include <eacp/Core/Utils/Strings.h>
+#include <eacp/GPUWidgets/Path/PathStroker.h>
+#include <eacp/Graphics/Image/Image.h>
+#include <eacp/UI/Host/ComponentHost.h>
+#include <eacp/UI/Render/Layer.h>
+#include <eacp/UI/Render/PathShape.h>
+
 #include <algorithm>
+#include <cmath>
 
 namespace eacp::SVG
 {
+// What a clip-path came to for one drawable: the region multiplying its
+// coverage, and the rectangle everything rectangular about its clips
+// intersected to.
+//
+// Both, and not one or the other. The rectangle is what a rectangular clip
+// is exactly, what an outer clip contributes when an inner one already holds
+// the mask, what a clip the atlas refused falls back to, and the only thing
+// that reaches the text renderer.
+struct SVGComponent::ClipState
+{
+    int maskIndex = -1;
+    Graphics::Rect rect;
+    bool hasRect = false;
+
+    bool isEmpty() const { return maskIndex < 0 && !hasRect; }
+};
+
+// One filled region: the mask a kernel rasterized for it and the colour it
+// is multiplied by. A stroke is one of these too, its geometry being the
+// region the pen covers rather than the pen's path.
+struct SVGComponent::Shape
+{
+    explicit Shape(UI::Component& owner)
+        : mask(owner)
+    {
+    }
+
+    UI::PathShape mask;
+    Graphics::Color colour;
+    ClipState clip;
+
+    // The gradient the colour is replaced by, empty for the usual case.
+    // Resolved when the shape was built rather than at paint time, because
+    // placing one needs the geometry: a gradient in bounding-box units means
+    // something different for every element it paints.
+    UI::Gradient gradient;
+
+    // The geometry's own bounds, kept because the mask's are only known once
+    // a kernel has rasterized it and this has to be readable before that.
+    Graphics::Rect maskBounds;
+};
+
+enum class SVGComponent::TextAnchor
+{
+    Start,
+    Middle,
+    End
+};
+
+// A string placed on its baseline, in this component's points. The anchor is
+// resolved at paint time rather than here, because resolving it needs the
+// width of the glyphs that will actually be drawn and only the renderer
+// knows that.
+struct SVGComponent::TextRun
+{
+    std::string text;
+    Graphics::Point baseline;
+    Graphics::Color colour;
+    TextAnchor anchor = TextAnchor::Start;
+
+    // The face, in the size the transform left it at. A value rather than an
+    // index into a table of renderers: one atlas holds every face the
+    // document uses, so there is no table and nothing to keep in step with
+    // it across a rebuild.
+    UI::Font font;
+
+    // Only the rectangle of it ever applies. See ClipState.
+    ClipState clip;
+};
+
+struct SVGComponent::EmbeddedImage
+{
+    Graphics::Image pixels;
+    UI::ImageRef texture;
+    int width = 0;
+    int height = 0;
+};
+
+struct SVGComponent::ImageRun
+{
+    EmbeddedImage* image = nullptr;
+    Graphics::Rect source;
+    Graphics::Rect dest;
+    float opacity = 1.f;
+    ClipState clip;
+};
+
+// A clip region the document referenced, built once however many drawables
+// it cuts.
+//
+// Shared where a group's clip-path covers twenty children, which is the
+// usual way a document writes one: the region is the same mask at the same
+// place for every one of them, so the twenty are one entry here. That is not
+// true of <use>, whose instances differ by a transform, and it stops being
+// true here for the same reason -- a clip in bounding-box units is placed
+// against each element it clips, so those do not share.
+struct SVGComponent::Clip
+{
+    explicit Clip(UI::Component& owner)
+        : mask(owner)
+    {
+    }
+
+    std::string reference;
+    GPUWidgets::AffineTransform transform;
+    Graphics::Rect objectBounds;
+
+    // Part of what two askers have to agree on before they share a region,
+    // since a clipPath written in percentages resolves to different geometry
+    // under two viewports however alike everything else about them is.
+    Viewport viewport;
+
+    // Unused for a clip that came out a rectangle, which needs no mask: the
+    // bounds below are the whole of it, and a scissor rect draws them for
+    // nothing.
+    UI::PathShape mask;
+    bool isRectangle = false;
+
+    Graphics::Rect bounds;
+};
+
+// Document order, which is paint order: SVG has no z-index and later
+// elements cover earlier ones. Shapes, text runs and groups live in their
+// own vectors because neither a PathShape nor a Layer can be moved -- each
+// registers with its component in its constructor -- so this is what keeps
+// them interleaved the way the markup had them.
+struct SVGComponent::Drawable
+{
+    enum class Kind
+    {
+        Shape,
+        Text,
+        Image,
+
+        // A group composited as a unit rather than drawn shape by shape,
+        // which is what a container's own opacity means. See OpacityGroup.
+        Group
+    };
+
+    Kind kind = Kind::Shape;
+    int index = 0;
+};
+
+// A container the document asked to fade as a whole: its content, and the
+// texture that content is rendered into so the fade can be applied once.
+//
+// The distinction is the whole feature. Multiplying a group's opacity into
+// each of its children's colours -- which is what this module did before --
+// fades the children; the format means the
+// group. They agree exactly until two shapes inside it overlap, and there
+// the first shows the seam between them and the second does not.
+//
+// Built innermost-first, because a layer may hold another and UI::Layer
+// renders them in the order they registered.
+struct SVGComponent::OpacityGroup
+{
+    explicit OpacityGroup(UI::Component& owner)
+        : layer(owner)
+    {
+    }
+
+    UI::Layer layer;
+    Vector<Drawable> content;
+};
+
 // Everything an element inherits from the tree above it.
 //
-// The whole reason it exists: SVGBuilder reads fill straight off the element
-// with no walk to the parent, so a `<g fill="red">` colours nothing and every
-// child of it comes out black. Most real documents set fill on a group, which
+// The whole reason it exists: reading fill straight off the element with no
+// walk to the parent means a `<g fill="red">` colours nothing and every child
+// of it comes out black. Most real documents set fill on a group, which
 // makes that one bug enough to render an illustration in the wrong colours from
 // end to end.
 struct SVGComponent::Style
@@ -27,12 +203,15 @@ struct SVGComponent::Style
         // Which includes the viewport, a clipPath's own geometry being as free
         // to write itself in percentages as anything else is.
         Viewport viewport;
+
+        int region = -1;
     };
 
     Graphics::Color fill = Graphics::Color::black();
     Graphics::Color stroke = Graphics::Color::black();
     bool hasFill = true;
     bool hasStroke = false;
+    bool visible = true;
 
     // The id a `fill="url(#id)"` names, empty for the usual case of a colour.
     // Inherited like the colour it stands in for, so a group can paint its
@@ -113,19 +292,9 @@ float strokeFlatness()
 // handed a fallback chain.
 std::string firstFontFamily(const std::string& value)
 {
-    auto end = value.find(',');
-    auto first = value.substr(0, end);
+    auto first = std::string_view {value}.substr(0, value.find(','));
 
-    auto isTrimmable = [](char c)
-    { return std::isspace(static_cast<unsigned char>(c)) || c == '\'' || c == '"'; };
-
-    while (!first.empty() && isTrimmable(first.front()))
-        first.erase(first.begin());
-
-    while (!first.empty() && isTrimmable(first.back()))
-        first.pop_back();
-
-    return first;
+    return std::string {Strings::trimmedView(first, " \t\n\v\f\r'\"")};
 }
 
 GPUWidgets::FillRule parseFillRule(const std::string& value)
@@ -188,7 +357,7 @@ void applyPaint(const std::string& value,
 void applyNumber(const std::string& value, float& target)
 {
     if (!value.empty())
-        target = Strings::parseFloatOr(value, target);
+        target = parseNumberOr(value, target);
 }
 
 void applyLength(const std::string& value,
@@ -219,6 +388,55 @@ bool isViewportTag(const std::string& tag)
 // honest document nests and short enough that a cycle costs nothing.
 constexpr int maxUseDepth = 8;
 
+constexpr int maxPatternTiles = 256;
+
+bool isDisplayed(const SVGElement& element)
+{
+    return !Strings::equalsCaseInsensitive(PropertyReader {element}("display"),
+                                           "none");
+}
+
+Graphics::Image decodeDataUri(const std::string& href)
+{
+    if (href.rfind("data:", 0) != 0)
+        return {};
+
+    auto comma = href.find(',');
+
+    if (comma == std::string::npos)
+        return {};
+
+    auto header = Strings::toLower(href.substr(5, comma - 5));
+
+    if (header.rfind("image/", 0) != 0
+        || header.find(";base64") == std::string::npos)
+        return {};
+
+    auto text = std::string {};
+    text.reserve(href.size() - comma);
+
+    for (auto i = comma + 1; i < href.size(); ++i)
+        if (!Strings::isAsciiSpace(href[i]))
+            text += href[i];
+
+    while (text.size() % 4 != 0)
+        text += '=';
+
+    auto bytes = Base64::decode(text);
+
+    if (!bytes.has_value() || bytes->empty())
+        return {};
+
+    return Graphics::Image::decode(
+        reinterpret_cast<const std::uint8_t*>(bytes->data()),
+        static_cast<int>(bytes->size()));
+}
+
+float boxFraction(const SVGElement& element, const std::string& name)
+{
+    return parseLength(element.attr(name), {1.f, 1.f}, LengthAxis::Horizontal, 0.f);
+}
+
 // An element's own opacity, which is not a thing that inherits: it applies to
 // the element, and for a container that means to the group rather than to each
 // child. Read here rather than folded into the style, because those two are
@@ -230,7 +448,7 @@ float elementOpacity(const SVGElement& element)
     if (value.empty())
         return 1.f;
 
-    return std::clamp(Strings::parseFloatOr(value, 1.f), 0.f, 1.f);
+    return std::clamp(parseNumberOr(value, 1.f), 0.f, 1.f);
 }
 
 void applyDashPattern(const std::string& value, GPUWidgets::DashPattern& dash)
@@ -238,8 +456,9 @@ void applyDashPattern(const std::string& value, GPUWidgets::DashPattern& dash)
     if (value.empty())
         return;
 
-    dash.lengths = Strings::toLower(value) == "none" ? Vector<float> {}
-                                                     : parseNumberList(value);
+    dash.lengths = Strings::equalsCaseInsensitive(value, "none")
+                       ? Vector<float> {}
+                       : parseNumberList(value);
 }
 } // namespace
 
@@ -288,12 +507,16 @@ void SVGComponent::applyPresentationAttributes(Style& style,
     auto weight = read("font-weight");
     if (!weight.empty())
         style.bold = weight == "bold" || weight == "bolder"
-                     || (std::isdigit(static_cast<unsigned char>(weight.front()))
-                         && std::stof(weight) >= 600.f);
+                     || (Strings::isAsciiDigit(weight.front())
+                         && parseNumberOr(weight, 0.f) >= 600.f);
 
     auto slant = read("font-style");
     if (!slant.empty())
         style.italic = slant == "italic" || slant == "oblique";
+
+    auto visibility = read("visibility");
+    if (!visibility.empty() && visibility != "inherit")
+        style.visible = visibility == "visible";
 
     // Read off the attribute and not through the declarations, unlike everything
     // above it. SVG 1.1 has no transform *property*, and the CSS one that came
@@ -320,9 +543,52 @@ void SVGComponent::applyPresentationAttributes(Style& style,
 SVGComponent::SVGComponent() = default;
 SVGComponent::~SVGComponent() = default;
 
+Graphics::Rect SVGComponent::getViewBox() const
+{
+    return viewBox;
+}
+
+PreserveAspectRatio SVGComponent::getAspectRatio() const
+{
+    return aspectRatio;
+}
+
+float SVGComponent::getDocumentWidth() const
+{
+    return documentWidth;
+}
+
+float SVGComponent::getDocumentHeight() const
+{
+    return documentHeight;
+}
+
+int SVGComponent::getShapeCount() const
+{
+    return shapes.size();
+}
+
+int SVGComponent::getOpacityGroupCount() const
+{
+    return groups.size();
+}
+
+int SVGComponent::getClipCount() const
+{
+    return clips.size();
+}
+
+int SVGComponent::getImageCount() const
+{
+    return images.size();
+}
+
 void SVGComponent::setDocument(const SVGElement& root)
 {
     documentRoot = root;
+
+    embeddedImages.clear();
+    embeddedImageIndex.clear();
 
     // Into the copy, not the argument: these outlive the call and the caller's
     // element does not have to.
@@ -347,9 +613,9 @@ void SVGComponent::setDocument(const SVGElement& root)
     {
         viewBox = {numbers[0], numbers[1], numbers[2], numbers[3]};
 
-        // The origin is subtracted, not ignored. SVGBuilder reads only the
-        // third and fourth numbers, so viewBox="10 20 100 100" renders shifted
-        // by (10, 20) and nothing says so.
+        // The origin is subtracted, not ignored. Reading only the third and
+        // fourth numbers renders viewBox="10 20 100 100" shifted by (10, 20)
+        // and nothing says so.
         if (!declaresWidth)
             documentWidth = viewBox.w;
 
@@ -378,6 +644,7 @@ void SVGComponent::clearContent()
     groups.clear();
     clips.clear();
     texts.clear();
+    images.clear();
 }
 
 // Every mask in the document, built against the size the component is now.
@@ -417,6 +684,9 @@ void SVGComponent::buildElement(const SVGElement& element,
                                 const Style& inherited,
                                 int depth)
 {
+    if (!isDisplayed(element))
+        return;
+
     auto style = inherited;
     applyPresentationAttributes(style, element);
 
@@ -426,7 +696,8 @@ void SVGComponent::buildElement(const SVGElement& element,
     // colour's, exactly, and multiplying it in costs nothing and needs no
     // texture. Only a container is a *group*, and only a group that is actually
     // being faded is worth one.
-    auto leaf = isShapeTag(element.tag) || element.tag == "text";
+    auto leaf =
+        isShapeTag(element.tag) || element.tag == "text" || element.tag == "image";
 
     if (leaf || own >= 1.f)
     {
@@ -482,13 +753,19 @@ void SVGComponent::buildElementContent(const SVGElement& element,
 {
     if (isShapeTag(element.tag))
     {
-        buildShapes(element, style);
+        buildShapes(element, style, depth);
         return;
     }
 
     if (element.tag == "text")
     {
         buildTextRun(element, style);
+        return;
+    }
+
+    if (element.tag == "image")
+    {
+        buildImage(element, style);
         return;
     }
 
@@ -561,6 +838,12 @@ Graphics::Rect SVGComponent::boundsOf(const Vector<Drawable>& drawables) const
         if (item.kind == Drawable::Kind::Group)
         {
             include(groups[item.index]->layer.getBounds());
+            continue;
+        }
+
+        if (item.kind == Drawable::Kind::Image)
+        {
+            include(images[item.index].dest);
             continue;
         }
 
@@ -711,8 +994,13 @@ void SVGComponent::buildNestedSvg(const SVGElement& element,
         buildElement(child, style, depth);
 }
 
-void SVGComponent::buildShapes(const SVGElement& element, const Style& style)
+void SVGComponent::buildShapes(const SVGElement& element,
+                               const Style& style,
+                               int depth)
 {
+    if (!style.visible)
+        return;
+
     // A degenerate transform collapses the document to nothing, and dividing the
     // flatness by it would ask for an unbounded number of segments on the way.
     auto scale = style.transform.getScaleFactor();
@@ -750,7 +1038,11 @@ void SVGComponent::buildShapes(const SVGElement& element, const Style& style)
     if (clip.hasRect && clip.rect.isEmpty())
         return;
 
-    if (!fillPath.isEmpty())
+    auto* pattern = findElementById(style.fillReference);
+
+    if (pattern != nullptr && pattern->tag == "pattern")
+        buildPatternFill(*pattern, fillPath, style, depth);
+    else if (!fillPath.isEmpty())
         addShape(
             fillPath.transformed(style.transform),
             style.fill.withAlpha(style.fill.a * style.opacity * style.fillOpacity),
@@ -789,7 +1081,7 @@ void SVGComponent::buildShapes(const SVGElement& element, const Style& style)
 
 void SVGComponent::buildTextRun(const SVGElement& element, const Style& style)
 {
-    if (element.textContent.empty())
+    if (!style.visible || element.textContent.empty())
         return;
 
     auto scale = style.transform.getScaleFactor();
@@ -802,8 +1094,8 @@ void SVGComponent::buildTextRun(const SVGElement& element, const Style& style)
     run.text = element.textContent;
 
     // SVG's y on a text element is the baseline, which is exactly what
-    // Graphics::drawText's pen wants. SVGBuilder guesses at y - fontSize
-    // instead, and then centres against a width of fontSize x length x 0.6.
+    // Graphics::drawText's pen wants, so it is used as given rather than
+    // guessed at from the font size.
     //
     // Only the origin is transformed. A rotated transform rotates where the text
     // sits and not the text, because a glyph is an axis-aligned quad out of an
@@ -845,6 +1137,169 @@ void SVGComponent::buildTextRun(const SVGElement& element, const Style& style)
     output->add({Drawable::Kind::Text, texts.size() - 1});
 }
 
+SVGComponent::EmbeddedImage*
+    SVGComponent::embeddedImageFor(const SVGElement& element)
+{
+    auto found = embeddedImageIndex.find(&element);
+
+    if (found == embeddedImageIndex.end())
+    {
+        auto href = element.attr("href");
+
+        if (href.empty())
+            href = element.attr("xlink:href");
+
+        auto& entry = embeddedImages.createNew();
+
+        entry.pixels = decodeDataUri(href);
+        entry.width = entry.pixels.width();
+        entry.height = entry.pixels.height();
+
+        found =
+            embeddedImageIndex.emplace(&element, embeddedImages.size() - 1).first;
+    }
+
+    auto* entry = &*embeddedImages[found->second];
+
+    return entry->width > 0 && entry->height > 0 ? entry : nullptr;
+}
+
+void SVGComponent::buildImage(const SVGElement& element, const Style& style)
+{
+    if (!style.visible || style.opacity <= 0.f)
+        return;
+
+    auto* embedded = embeddedImageFor(element);
+
+    if (embedded == nullptr)
+        return;
+
+    auto natural =
+        Graphics::Rect {0.f, 0.f, (float) embedded->width, (float) embedded->height};
+
+    auto port = Graphics::Rect {
+        lengthAttr(element, "x", style.viewport, LengthAxis::Horizontal),
+        lengthAttr(element, "y", style.viewport, LengthAxis::Vertical),
+        lengthAttr(
+            element, "width", style.viewport, LengthAxis::Horizontal, natural.w),
+        lengthAttr(
+            element, "height", style.viewport, LengthAxis::Vertical, natural.h)};
+
+    if (port.isEmpty())
+        return;
+
+    auto fit = parsePreserveAspectRatio(element.attr("preserveAspectRatio"));
+    auto placement = viewBoxTransform(natural, port, fit).then(style.transform);
+
+    if (placement.getDeterminant() == 0.f)
+        return;
+
+    auto dest = style.transform.apply(port).intersection(placement.apply(natural));
+
+    if (dest.isEmpty())
+        return;
+
+    auto clip = resolveClips(style, port);
+
+    if (clip.hasRect && clip.rect.isEmpty())
+        return;
+
+    images.add(
+        {embedded, placement.inverted().apply(dest), dest, style.opacity, clip});
+    output->add({Drawable::Kind::Image, images.size() - 1});
+}
+
+void SVGComponent::buildPatternFill(const SVGElement& element,
+                                    const GPUWidgets::Path& fillPath,
+                                    const Style& style,
+                                    int depth)
+{
+    if (fillPath.isEmpty() || depth >= maxUseDepth)
+        return;
+
+    auto box = fillPath.getBounds();
+
+    auto length = [&](const std::string& name, LengthAxis axis)
+    { return lengthAttr(element, name, style.viewport, axis); };
+
+    auto tile = element.attr("patternUnits") == "userSpaceOnUse"
+                    ? Graphics::Rect {length("x", LengthAxis::Horizontal),
+                                      length("y", LengthAxis::Vertical),
+                                      length("width", LengthAxis::Horizontal),
+                                      length("height", LengthAxis::Vertical)}
+                    : Graphics::Rect {box.x + box.w * boxFraction(element, "x"),
+                                      box.y + box.h * boxFraction(element, "y"),
+                                      box.w * boxFraction(element, "width"),
+                                      box.h * boxFraction(element, "height")};
+
+    if (tile.isEmpty())
+        return;
+
+    auto content = GPUWidgets::AffineTransform {};
+    auto numbers = parseNumberList(element.attr("viewBox"));
+
+    if (numbers.size() >= 4)
+        content = viewBoxTransform(
+            {numbers[0], numbers[1], numbers[2], numbers[3]},
+            {0.f, 0.f, tile.w, tile.h},
+            parsePreserveAspectRatio(element.attr("preserveAspectRatio")));
+    else if (element.attr("patternContentUnits") == "objectBoundingBox")
+        content = GPUWidgets::AffineTransform::scaling(box.w, box.h);
+
+    auto patternTransform = parseTransformMatrix(element.attr("patternTransform"));
+
+    if (patternTransform.getDeterminant() == 0.f)
+        return;
+
+    auto patternToComponent = patternTransform.then(style.transform);
+    auto covered = patternTransform.inverted().apply(box);
+
+    auto firstColumn = (int) std::floor((covered.x - tile.x) / tile.w);
+    auto lastColumn = (int) std::ceil((covered.right() - tile.x) / tile.w);
+    auto firstRow = (int) std::floor((covered.y - tile.y) / tile.h);
+    auto lastRow = (int) std::ceil((covered.bottom() - tile.y) / tile.h);
+
+    if ((long long) (lastColumn - firstColumn) * (lastRow - firstRow)
+        > maxPatternTiles)
+        return;
+
+    auto shape =
+        addClipRegion(fillPath.transformed(style.transform), style.fillRule);
+
+    for (auto row = firstRow; row < lastRow; ++row)
+    {
+        for (auto column = firstColumn; column < lastColumn; ++column)
+        {
+            auto cell = Graphics::Rect {tile.x + tile.w * (float) column,
+                                        tile.y + tile.h * (float) row,
+                                        tile.w,
+                                        tile.h};
+
+            auto cellPath = GPUWidgets::Path {};
+            cellPath.addRect(cell);
+
+            auto tileStyle = Style {};
+            tileStyle.viewport = style.viewport;
+            tileStyle.opacity = style.opacity * style.fillOpacity;
+            tileStyle.transform =
+                content
+                    .then(GPUWidgets::AffineTransform::translation(cell.x, cell.y))
+                    .then(patternToComponent);
+            tileStyle.clips = style.clips;
+            tileStyle.clips.add(
+                {{},
+                 {},
+                 {},
+                 addClipRegion(cellPath.transformed(patternToComponent),
+                               GPUWidgets::FillRule::NonZero)});
+            tileStyle.clips.add({{}, {}, {}, shape});
+
+            for (auto& child: element.children)
+                buildElement(child, tileStyle, depth + 1);
+        }
+    }
+}
+
 void SVGComponent::addShape(const GPUWidgets::Path& path,
                             const Graphics::Color& colour,
                             GPUWidgets::FillRule rule,
@@ -879,13 +1334,13 @@ int SVGComponent::findOrAddClip(const std::string& reference,
     if (placedAgainstBox && (objectBounds.w <= 0.f || objectBounds.h <= 0.f))
         return -1;
 
-    auto bounds = placedAgainstBox ? objectBounds : Graphics::Rect {};
+    auto placementBounds = placedAgainstBox ? objectBounds : Graphics::Rect {};
 
     auto matches = [&](const Clip& clip)
     {
         return clip.reference == reference && clip.transform == transform
                && clip.viewport == viewport
-               && UI::sameRect(clip.objectBounds, bounds);
+               && UI::sameRect(clip.objectBounds, placementBounds);
     };
 
     for (auto i = 0; i < clips.size(); ++i)
@@ -898,7 +1353,7 @@ int SVGComponent::findOrAddClip(const std::string& reference,
         return -1;
 
     auto region = resolveClipPath(
-        reference, elementsById, bounds, viewport, fillFlatness() / scale);
+        reference, elementsById, placementBounds, viewport, fillFlatness() / scale);
 
     // Not a clipPath, or a reference to nothing at all: ignored, and the element
     // draws unclipped. A clipPath that *is* one and holds no geometry is the
@@ -907,14 +1362,21 @@ int SVGComponent::findOrAddClip(const std::string& reference,
     if (!region.resolved)
         return -1;
 
-    auto path = region.path.transformed(transform);
-
-    auto& clip = clips.createNew(*this);
+    auto index = addClipRegion(region.path.transformed(transform), region.rule);
+    auto& clip = *clips[index];
 
     clip.reference = reference;
     clip.transform = transform;
-    clip.objectBounds = bounds;
+    clip.objectBounds = placementBounds;
     clip.viewport = viewport;
+
+    return index;
+}
+
+int SVGComponent::addClipRegion(const GPUWidgets::Path& path,
+                                GPUWidgets::FillRule rule)
+{
+    auto& clip = clips.createNew(*this);
 
     // A rectangle is a scissor rect: exact, free of the atlas, and the only kind
     // of clip that reaches the glyphs. Worth testing for rather than assuming
@@ -934,7 +1396,7 @@ int SVGComponent::findOrAddClip(const std::string& reference,
     // leaves nothing for another shape to sample, and a clip is only a clip
     // because something else can read it.
     clip.mask.setBacking(UI::PathShape::Backing::Mask);
-    clip.mask.setPath(path, region.rule);
+    clip.mask.setPath(path, rule);
 
     return clips.size() - 1;
 }
@@ -947,10 +1409,11 @@ SVGComponent::ClipState
 
     for (const auto& reference: style.clips)
     {
-        auto index = findOrAddClip(reference.reference,
-                                   reference.transform,
-                                   reference.viewport,
-                                   objectBounds);
+        auto index = reference.region >= 0 ? reference.region
+                                           : findOrAddClip(reference.reference,
+                                                           reference.transform,
+                                                           reference.viewport,
+                                                           objectBounds);
 
         if (index < 0)
             continue;
@@ -1106,6 +1569,20 @@ void SVGComponent::paintDrawables(UI::Graphics& g, const Vector<Drawable>& drawa
         g.drawText(run.text, {x, run.baseline.y});
     };
 
+    auto drawImage = [&](const ImageRun& run)
+    {
+        auto& image = *run.image;
+
+        if (image.texture == nullptr && image.pixels.isValid()
+            && getHost() != nullptr)
+        {
+            image.texture = getHost()->getImageCache().get(image.pixels);
+            image.pixels = {};
+        }
+
+        g.drawImage(image.texture, run.source, run.dest, run.opacity);
+    };
+
     auto applyClip = [&](const ClipState& clip)
     {
         if (clip.hasRect)
@@ -1120,6 +1597,12 @@ void SVGComponent::paintDrawables(UI::Graphics& g, const Vector<Drawable>& drawa
         if (item.kind == Drawable::Kind::Text)
         {
             drawText(texts[item.index]);
+            return;
+        }
+
+        if (item.kind == Drawable::Kind::Image)
+        {
+            drawImage(images[item.index]);
             return;
         }
 
@@ -1143,6 +1626,7 @@ void SVGComponent::paintDrawables(UI::Graphics& g, const Vector<Drawable>& drawa
         const auto* clip =
             item.kind == Drawable::Kind::Text    ? &texts[item.index].clip
             : item.kind == Drawable::Kind::Shape ? &shapes[item.index]->clip
+            : item.kind == Drawable::Kind::Image ? &images[item.index].clip
                                                  : nullptr;
 
         // Only where there is one. A clip costs a batch break each way, and a

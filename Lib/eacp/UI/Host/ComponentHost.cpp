@@ -1,7 +1,67 @@
 #include "ComponentHost.h"
 
+#include "../Component/GPUComponent.h"
+#include "../Widgets/TouchScroller.h"
+
+#include <eacp/GPU/Frame/Frame.h>
+
+#include <algorithm>
+#include <ranges>
+#include <utility>
+
 namespace eacp::UI
 {
+namespace
+{
+constexpr auto maximumPathPasses = 9;
+
+// How far an unclipped component's recording reaches either way, in points:
+// past any surface, and well inside what a float holds exactly.
+constexpr auto unclippedReach = 1.0e6f;
+
+Rect everywhere()
+{
+    return {-unclippedReach,
+            -unclippedReach,
+            unclippedReach * 2.f,
+            unclippedReach * 2.f};
+}
+
+FileDropTarget* asInterestedFileDropTarget(Component& component,
+                                           const Vector<std::string>& files)
+{
+    auto* target = dynamic_cast<FileDropTarget*>(&component);
+    return target != nullptr && target->isInterestedInFileDrop(files) ? target
+                                                                      : nullptr;
+}
+
+Component* visibleChildAt(Component& parent, Point& localPoint)
+{
+    for (auto* child: std::ranges::reverse_view(parent.getChildren()))
+    {
+        auto bounds = child->getBounds();
+        auto childPoint = Point {localPoint.x - bounds.x, localPoint.y - bounds.y};
+
+        if (child->isVisible() && child->hitTest(childPoint))
+        {
+            localPoint = childPoint;
+            return child;
+        }
+    }
+
+    return nullptr;
+}
+
+bool isWithin(const Component* component, const Component& subtree)
+{
+    for (; component != nullptr; component = component->getParentComponent())
+        if (component == &subtree)
+            return true;
+
+    return false;
+}
+} // namespace
+
 ComponentHost::ComponentHost()
 {
     // No multisampling, for two reasons that point the same way. The clip is a
@@ -18,6 +78,8 @@ ComponentHost::ComponentHost()
     // what a press on any part of the tree should do anyway -- clicking an
     // interface is how a user says the keyboard belongs to it.
     setGrabsFocusOnMouseDown(true);
+
+    setAcceptsFileDrops(true);
 }
 
 ComponentHost::~ComponentHost()
@@ -26,19 +88,12 @@ ComponentHost::~ComponentHost()
         root->host = nullptr;
 }
 
+// The whole subtree and not just the component: a child it does not own is cut
+// loose without being removed, so once it is detached nothing would tell the
+// host about it again, and it would be animated or pressed after it is gone.
 void ComponentHost::componentDeleted(Component& component)
 {
-    if (hoveredComponent == &component)
-        hoveredComponent = nullptr;
-
-    if (mouseDownTarget == &component)
-        mouseDownTarget = nullptr;
-
-    // Dropped rather than moved on. Telling the next component in the focus
-    // order that it has the keyboard while a subtree is halfway through being
-    // destroyed is how a focusGained lands on something already gone.
-    if (focusedComponent == &component)
-        focusedComponent = nullptr;
+    subtreeDetached(component);
 
     if (root == &component)
     {
@@ -52,16 +107,232 @@ void ComponentHost::componentDeleted(Component& component)
     }
 }
 
+// No callbacks, only pointers dropped: this runs from a destructor too, where
+// the component's own overrides are already gone. The hover flag is a member of
+// the base, so it is put right for a component that lives on.
+void ComponentHost::subtreeDetached(Component& subtree)
+{
+    if (isWithin(hoveredComponent, subtree))
+    {
+        hoveredComponent->mouseOver = false;
+        hoveredComponent = nullptr;
+    }
+
+    if (isWithin(fileDragTarget, subtree))
+        fileDragTarget = nullptr;
+
+    if (isWithin(mouseDownTarget, subtree))
+    {
+        mouseDownTarget = nullptr;
+        touch = {};
+    }
+
+    // Dropped rather than moved on. Telling the next component in the focus
+    // order that it has the keyboard while a subtree is halfway through being
+    // destroyed is how a focusGained lands on something already gone.
+    if (isWithin(focusedComponent, subtree))
+        focusedComponent = nullptr;
+
+    forgetAnimationsIn(subtree);
+}
+
 void ComponentHost::setRootComponent(Component& newRoot)
 {
+    // The same root set again keeps what it had; a different one takes the old
+    // tree's hover, focus and press with it.
+    if (root == &newRoot)
+        forgetAnimationsIn(*root);
+    else if (root != nullptr)
+        subtreeDetached(*root);
+
     if (root != nullptr)
         root->host = nullptr;
 
     root = &newRoot;
     root->host = this;
-    root->setBounds(getLocalBounds());
+    root->setBounds(getRootBounds());
+
+    subtreeAttached(*root);
 
     repaint();
+}
+
+Rect ComponentHost::getRootBounds() const
+{
+    auto bounds = getLocalBounds();
+
+    if (!respectsSafeArea)
+        return bounds;
+
+    auto inset = bounds.inset(getSafeAreaInsets());
+
+    return {inset.x, inset.y, std::max(0.f, inset.w), std::max(0.f, inset.h)};
+}
+
+void ComponentHost::setRespectsSafeArea(bool shouldRespect)
+{
+    if (respectsSafeArea == shouldRespect)
+        return;
+
+    respectsSafeArea = shouldRespect;
+    safeAreaInsetsChanged();
+}
+
+bool ComponentHost::getRespectsSafeArea() const
+{
+    return respectsSafeArea;
+}
+
+void ComponentHost::safeAreaInsetsChanged()
+{
+    if (root == nullptr)
+        return;
+
+    root->setBounds(getRootBounds());
+    repaint();
+}
+
+eacp::Graphics::MouseEvent
+    ComponentHost::inRootSpace(const eacp::Graphics::MouseEvent& event) const
+{
+    if (root == nullptr)
+        return event;
+
+    auto origin = Point {root->getBounds().x, root->getBounds().y};
+    auto result = event;
+
+    result.pos = event.pos - origin;
+    result.downPos = event.downPos - origin;
+
+    return result;
+}
+
+void ComponentHost::startAnimating(Component& component)
+{
+    if (!animating.addIfNotThere(&component))
+        return;
+
+    startAnimationClock();
+}
+
+void ComponentHost::stopAnimating(Component& component)
+{
+    for (auto*& entry: animating)
+        if (entry == &component)
+            entry = nullptr;
+
+    if (!advancingAnimations)
+        animating.removeAllMatches(static_cast<Component*>(nullptr));
+
+    retireAnimationClockWhenIdle();
+}
+
+bool ComponentHost::isAnimating(const Component& component) const
+{
+    return animating.contains(&component);
+}
+
+void ComponentHost::forgetAnimationsIn(Component& subtree)
+{
+    for (auto*& entry: animating)
+        if (isWithin(entry, subtree))
+            entry = nullptr;
+
+    if (!advancingAnimations)
+        animating.removeAllMatches(static_cast<Component*>(nullptr));
+
+    retireAnimationClockWhenIdle();
+}
+
+void ComponentHost::subtreeAttached(Component& subtree)
+{
+    for (auto* layer: subtree.getLayers())
+        if (layer->frameComponent != nullptr)
+            layer->frameComponent->resumeIfContinuous();
+
+    for (auto* child: subtree.getChildren())
+        subtreeAttached(*child);
+}
+
+void ComponentHost::advanceAnimations(double seconds)
+{
+    advancingAnimations = true;
+
+    // By index, since a component may start another as it advances.
+    for (auto index = 0; index < animating.size(); ++index)
+    {
+        auto* component = animating[index];
+
+        if (component != nullptr && !component->advanceAnimation(seconds))
+            animating[index] = nullptr;
+    }
+
+    advancingAnimations = false;
+    animating.removeAllMatches(static_cast<Component*>(nullptr));
+
+    retireAnimationClockWhenIdle();
+}
+
+bool ComponentHost::isAnimating() const
+{
+    return !animating.empty();
+}
+
+void ComponentHost::setAnimationClockEnabled(bool shouldRun)
+{
+    animationClockEnabled = shouldRun;
+
+    if (!shouldRun)
+        animationClock.reset();
+    else if (!animating.empty())
+        startAnimationClock();
+}
+
+void ComponentHost::setAnimationMaxFps(int fps)
+{
+    animationMaxFps = std::max(0, fps);
+
+    if (animationClock != nullptr)
+        animationClock->setMaxFps(animationMaxFps);
+}
+
+int ComponentHost::getAnimationMaxFps() const
+{
+    return animationMaxFps;
+}
+
+void ComponentHost::startAnimationClock()
+{
+    if (!animationClockEnabled || animationClock != nullptr)
+        return;
+
+    auto tick = [this](Threads::FrameTime frame) { advanceAnimations(frame.delta); };
+    animationClock.create(Threads::DisplayLink::FrameCallback {tick});
+    animationClock->setMaxFps(animationMaxFps);
+}
+
+// Later rather than now: this is usually running inside the link's own tick,
+// and a link cannot be destroyed from there.
+void ComponentHost::retireAnimationClockWhenIdle()
+{
+    if (!animating.empty() || animationClock == nullptr || animationClockRetiring)
+        return;
+
+    animationClockRetiring = true;
+
+    auto token = std::weak_ptr<bool> {alive};
+    auto retire = [this, token]
+    {
+        if (token.expired())
+            return;
+
+        animationClockRetiring = false;
+
+        if (animating.empty())
+            animationClock.reset();
+    };
+
+    Threads::callAsync(retire);
 }
 
 float ComponentHost::getAtlasFillFraction() const
@@ -72,6 +343,14 @@ float ComponentHost::getAtlasFillFraction() const
 int ComponentHost::getAtlasSize() const
 {
     return paths.has_value() ? paths->getWidth() : 0;
+}
+
+void ComponentHost::setAtlasQuietWalksToShrink(int walks)
+{
+    atlasQuietWalks = walks;
+
+    if (paths.has_value())
+        paths->setQuietWalksToShrink(walks);
 }
 
 void ComponentHost::setBackgroundColour(const Color& colour)
@@ -137,6 +416,16 @@ float ComponentHost::getAscent(const Font& fontToUse) const
     return renderer().ascent(fontToUse);
 }
 
+float ComponentHost::getDescent(const Font& fontToUse) const
+{
+    return renderer().descent(fontToUse);
+}
+
+FontMetrics ComponentHost::getFontMetrics(const Font& fontToUse) const
+{
+    return renderer().metrics(fontToUse);
+}
+
 void ComponentHost::setFontPointSize(float points)
 {
     auto updated = font;
@@ -165,6 +454,7 @@ void ComponentHost::resized()
     if (!shapes.has_value())
     {
         paths.emplace();
+        paths->setQuietWalksToShrink(atlasQuietWalks);
         shapes.emplace(*paths,
                        gradientRamps(),
                        Point {bounds.w, bounds.h},
@@ -173,11 +463,12 @@ void ComponentHost::resized()
         meshes.emplace(
             *paths, gradientRamps(), Point {bounds.w, bounds.h}, sampleCount());
         images.emplace(*paths, Point {bounds.w, bounds.h}, sampleCount());
+        images->setPixelScale(backingScale());
         layers.emplace(Point {bounds.w, bounds.h}, sampleCount());
     }
 
     if (root != nullptr)
-        root->setBounds(bounds);
+        root->setBounds(getRootBounds());
 }
 
 // A resize only moves the logical space the shaders map from, so every batch is
@@ -191,6 +482,7 @@ void ComponentHost::setSurfaceSize(Point size)
     shapes->setPixelScale(backingScale());
     meshes->setLogicalSize(size);
     images->setLogicalSize(size);
+    images->setPixelScale(backingScale());
     layers->setLogicalSize(size);
 }
 
@@ -207,6 +499,14 @@ void ComponentHost::record(Component& component)
 {
     auto local = component.getLocalBounds();
 
+    // Recorded against no edge at all when the component may paint past its
+    // own: the walk that plays it back is what cuts it, to its parent's clip.
+    if (component.isPaintingUnclipped())
+        local = {-unclippedReach,
+                 -unclippedReach,
+                 unclippedReach * 2.f,
+                 unclippedReach * 2.f};
+
     component.paintList.clear();
     component.overList.clear();
 
@@ -215,6 +515,10 @@ void ComponentHost::record(Component& component)
     // rather than having the request cleared out from under it. Bringing that
     // frame about is a separate matter -- see Component::repaint.
     component.selfDirty = false;
+
+    // A path set from here on is one this frame can still draw: see
+    // rasterizePathsSetWhilePainting, and PathShape for how it tells.
+    painting = true;
 
     {
         auto g = Graphics {component.paintList, gradientRamps(), renderer(), local};
@@ -226,6 +530,8 @@ void ComponentHost::record(Component& component)
         component.paintOverChildren(g);
     }
 
+    painting = false;
+
     ++paintedThisWalk;
 }
 
@@ -236,6 +542,8 @@ bool ComponentHost::recordComponent(Component& component)
     // here, or nothing would reach it on the frame it is shown again.
     if (!component.isVisible())
         return component.needsRecording();
+
+    auto paintedBefore = paintedThisWalk;
 
     if (component.selfDirty)
         record(component);
@@ -251,7 +559,27 @@ bool ComponentHost::recordComponent(Component& component)
     // chain of ancestors marked all the way to the root.
     component.descendantDirty = pending;
 
-    return pending;
+    // A captured subtree recorded anywhere but just before its layer renders --
+    // by hand through paintDirtyComponents, or again because the glyph atlas
+    // was cleared under this walk -- leaves the layer holding a picture of the
+    // recordings it replaced, and the layer has already been rendered for this
+    // frame. So it is marked, and the frame after this one draws it again.
+    //
+    // Judged by what was painted rather than by what is still owed, which a
+    // hidden child never recorded goes on owing for as long as it is hidden.
+    if (component.capturingLayer != nullptr && &component != recordingContent
+        && paintedThisWalk != paintedBefore)
+    {
+        component.capturingLayer->contentChanged();
+        repaint();
+    }
+
+    // Itself as well as what is below: a paint() that asked for another left
+    // this component marked, and its repaint() stopped at the parent being
+    // walked, whose bit is about to be recomputed from this answer. Counting
+    // only the children would clear the chain to it, and no walk would reach it
+    // again until something else marked the way.
+    return pending || component.selfDirty;
 }
 
 int ComponentHost::paintDirtyComponents()
@@ -260,6 +588,15 @@ int ComponentHost::paintDirtyComponents()
         return 0;
 
     recordTree();
+
+    // No frame to rasterize in, so a path a paint() set here waits for the
+    // next one, its component marked to be recorded again once it has a mask.
+    if (pathsSetWhilePainting)
+    {
+        pathsSetWhilePainting = false;
+        markOwnersOfDirtyPaths(*root);
+        repaint();
+    }
 
     return paintedThisWalk;
 }
@@ -313,6 +650,17 @@ void ComponentHost::playComponent(Component& component,
                                   Point origin,
                                   const Rect& clip)
 {
+    if (component.capturingLayer != nullptr)
+        return;
+
+    playSubtree(component, player, origin, clip);
+}
+
+void ComponentHost::playSubtree(Component& component,
+                                DrawPlayer& player,
+                                Point origin,
+                                const Rect& clip)
+{
     if (!component.isVisible())
         return;
 
@@ -320,21 +668,24 @@ void ComponentHost::playComponent(Component& component,
     auto position = Point {origin.x + bounds.x, origin.y + bounds.y};
 
     // Where this component may draw, in surface points: its own bounds, narrowed
-    // by everything its ancestors left of them.
-    auto visible = clip.intersection({position.x, position.y, bounds.w, bounds.h});
+    // by everything its ancestors left of them -- or, for one painting
+    // unclipped, everything they left whatever its bounds.
+    auto own = Rect {position.x, position.y, bounds.w, bounds.h};
+    auto visibleArea =
+        component.isPaintingUnclipped() ? clip : clip.intersection(own);
 
     // A component scrolled out of its parent, or entirely behind an opaque
     // ancestor's clip, costs nothing at all. The whole subtree goes with it,
     // since a child cannot escape this clip.
-    if (visible.isEmpty())
+    if (visibleArea.isEmpty())
         return;
 
-    player.play(component.paintList, position, visible);
+    player.play(component.paintList, position, visibleArea);
 
     for (auto* child: component.getChildren())
-        playComponent(*child, player, position, visible);
+        playComponent(*child, player, position, visibleArea);
 
-    player.play(component.overList, position, visible);
+    player.play(component.overList, position, visibleArea);
 }
 
 void ComponentHost::markAllPathsDirty(Component& component)
@@ -350,6 +701,13 @@ void ComponentHost::rasterizeDirtyPaths(Component& component,
                                         GPUWidgets::CoverageBatch& batch,
                                         PathWalk& walk)
 {
+    // A hidden subtree is not drawn, so it takes no room in the atlas either.
+    // Its shapes keep their dirty flag rather than losing it -- this walk visits
+    // the whole tree every frame, so the first one after the subtree is shown
+    // again is the one that rasterizes them, before anything records their uv.
+    if (!component.isVisible())
+        return;
+
     for (auto* shape: component.getPathShapes())
     {
         if (shape->isDirty())
@@ -362,6 +720,24 @@ void ComponentHost::rasterizeDirtyPaths(Component& component,
             // the fix is to start the whole walk again against the new layout.
             if (paths->takeMovedFlag())
                 walk.atlasMoved = true;
+
+            // The recording names the old bounds and uv, so it is stale
+            // whoever changed the shape. Usually the setter has already said so
+            // through repaint(); a path set inside a paint() has not, since the
+            // walk that set it is the one that will record it again. Marked
+            // without asking for a frame, this being the frame.
+            if (!component.selfDirty)
+            {
+                component.selfDirty = true;
+                component.markAncestorsDirty();
+            }
+
+            if (walk.deferDrops && shape->wasDropped())
+            {
+                shape->invalidate();
+                ++walk.deferred;
+                continue;
+            }
         }
 
         // Counted whether or not it was rasterized this frame. A shape the
@@ -401,17 +777,122 @@ void ComponentHost::renderLayers(GPU::Frame& frame)
         return;
 
     lastRenderedLayers = 0;
-    renderLayers(*root, frame);
+    paintedThisWalk = 0;
+    renderedGPUComponentsThisWalk = 0;
+    culledGPUComponentsThisWalk = 0;
+    hiddenGPUComponentsThisWalk = 0;
+
+    auto size = frame.logicalSize();
+    renderLayers(*root, frame, {}, {0.f, 0.f, size.x, size.y});
+
+    lastRenderedGPUComponents = renderedGPUComponentsThisWalk;
+    lastCulledGPUComponents = culledGPUComponentsThisWalk;
+    lastHiddenGPUComponents = hiddenGPUComponentsThisWalk;
 }
 
-void ComponentHost::renderLayers(Component& component, GPU::Frame& frame)
+void ComponentHost::renderLayers(Component& component,
+                                 GPU::Frame& frame,
+                                 Point origin,
+                                 const Rect& clip)
 {
+    // Skipped while hidden, as its paths are: a layer rendered now would draw
+    // shapes that have not been rasterized, and be marked rendered with nothing
+    // in it. Left dirty, it renders on the frame the subtree is shown -- after
+    // rasterizePaths has given its shapes masks in the atlas as it is then.
+    if (!component.isVisible())
+    {
+        markGPUComponentsHidden(component);
+        return;
+    }
+
+    auto bounds = component.getBounds();
+    auto position = Point {origin.x + bounds.x, origin.y + bounds.y};
+    auto own = Rect {position.x, position.y, bounds.w, bounds.h};
+
+    auto reach = component.capturingLayer != nullptr ? everywhere() : clip;
+
+    auto visibleArea =
+        component.isPaintingUnclipped() ? reach : reach.intersection(own);
+
+    // Walked whether or not anything of it is visible: a culled GPUComponent
+    // still has to hear that it is, and every other layer renders as it did.
     for (auto* child: component.getChildren())
-        renderLayers(*child, frame);
+        renderLayers(*child, frame, position, visibleArea);
+
+    auto visibleLocal = visibleArea.isEmpty() ? Rect {}
+                                              : Rect {visibleArea.x - position.x,
+                                                      visibleArea.y - position.y,
+                                                      visibleArea.w,
+                                                      visibleArea.h};
+
+    // An onRender layer samples whatever it likes, and what it is most likely
+    // to sample is a layer registered before it -- so one rendering again is
+    // taken to mean every onRender layer after it has to as well.
+    auto earlierLayerRendered = false;
 
     for (auto* layer: component.getLayers())
-        if (layer->isDirty())
+    {
+        if (layer->rendersFrame())
+        {
+            if (renderFrameLayer(*layer, frame, visibleLocal, earlierLayerRendered))
+                earlierLayerRendered = true;
+
+            continue;
+        }
+
+        if (recordContent(*layer))
+            layer->contentChanged();
+
+        if (earlierLayerRendered && layer->rendersOwnPass())
+            layer->contentChanged();
+
+        if (layer->needsRendering(backingScale()))
+        {
             renderLayer(*layer, frame);
+            earlierLayerRendered = true;
+        }
+    }
+}
+
+bool ComponentHost::recordContent(Layer& layer)
+{
+    auto* content = layer.getContent();
+
+    if (layer.rendersOwnPass() || content == nullptr || !content->isVisible()
+        || !content->needsRecording())
+        return false;
+
+    recordingContent = content;
+
+    auto paintedBefore = paintedThisWalk;
+    auto before = renderer().generation();
+
+    recordComponent(*content);
+
+    // The glyph atlas filled and was cleared, as recordDirtyTree has to allow
+    // for -- and answered the same way, against the whole tree, since every
+    // recording made before this one names texels that are somebody else's.
+    if (renderer().generation() != before)
+    {
+        markTreeDirty(*root);
+        recordComponent(*content);
+    }
+
+    recordingContent = nullptr;
+
+    return paintedThisWalk != paintedBefore;
+}
+
+void ComponentHost::recordLayer(Layer& layer, DrawList& list)
+{
+    auto bounds = layer.getBounds();
+    auto g = Graphics {list, *ramps, renderer(), {0.f, 0.f, bounds.w, bounds.h}};
+
+    // So the content draws in the coordinates it was authored in and the
+    // layer's own top-left lands on the texture's.
+    g.translate(-bounds.x, -bounds.y);
+
+    layer.onPaint(g);
 }
 
 void ComponentHost::renderLayer(Layer& layer, GPU::Frame& frame)
@@ -421,6 +902,38 @@ void ComponentHost::renderLayer(Layer& layer, GPU::Frame& frame)
     if (!layer.ensureTexture(backingScale()))
         return;
 
+    if (layer.rendersOwnPass())
+    {
+        renderOwnPass(layer, frame);
+        return;
+    }
+
+    // Recorded before the pass opens, as a component's band is: what the
+    // drawing asks for on the way - a picture rendered off-screen, which
+    // nests a frame and flushes this one - must not find an encoder open.
+    // Played straight away rather than kept: a layer already has a cache --
+    // its own texture, which is only rebuilt when the layer is dirty -- so a
+    // second one for the drawing that fills it would be a list that is
+    // written and read once.
+    auto list = std::optional<DrawList> {};
+
+    // A path the onPaint sets is rasterized after the walk, by which time this
+    // layer has been rendered without it -- and nothing else would ever render
+    // it again, a layer's own drawing being invisible to the host. So the onPaint
+    // runs as a paint() does, and a path it set marks the layer below.
+    auto setBefore = pathsSetWhilePainting;
+    pathsSetWhilePainting = false;
+
+    if (layer.getContent() == nullptr)
+    {
+        auto wasPainting = std::exchange(painting, true);
+        recordLayer(layer, list.emplace());
+        painting = wasPainting;
+    }
+
+    auto setByOnPaint = pathsSetWhilePainting;
+    pathsSetWhilePainting = setBefore || setByOnPaint;
+
     // The renderers are the tree's own, pointed at this pass and told the
     // layer's size. One set rather than a second, because a pipeline is
     // unaffected by what it draws into: the target's format and sample count are
@@ -429,6 +942,11 @@ void ComponentHost::renderLayer(Layer& layer, GPU::Frame& frame)
     descriptor.clearColor = Color::black(0.f);
 
     auto pass = frame.beginPass(layer.getTexture(), descriptor);
+
+    // The texture is kept across a shrink, so it may be larger than the content.
+    // Mapped onto the whole of it, the bounds would be stretched across texels
+    // the composite never samples.
+    pass.setViewport(layer.getContentArea());
 
     setSurfaceSize({bounds.w, bounds.h});
 
@@ -440,23 +958,6 @@ void ComponentHost::renderLayer(Layer& layer, GPU::Frame& frame)
     text->begin();
 
     {
-        // Recorded and played straight away rather than kept. A layer already
-        // has a cache -- its own texture, which is only rebuilt when the layer
-        // is dirty -- so a second one for the drawing that fills it would be a
-        // list that is written and read once.
-        auto list = DrawList {};
-
-        {
-            auto g =
-                Graphics {list, *ramps, renderer(), {0.f, 0.f, bounds.w, bounds.h}};
-
-            // So the content draws in the coordinates it was authored in and the
-            // layer's own top-left lands on the texture's.
-            g.translate(-bounds.x, -bounds.y);
-
-            layer.onPaint(g);
-        }
-
         auto player = DrawPlayer {*shapes,
                                   *meshes,
                                   *images,
@@ -466,7 +967,11 @@ void ComponentHost::renderLayer(Layer& layer, GPU::Frame& frame)
                                   {0.f, 0.f, bounds.w, bounds.h},
                                   backingScale()};
 
-        player.play(list, {}, {0.f, 0.f, bounds.w, bounds.h});
+        if (list)
+            player.play(*list, {}, {0.f, 0.f, bounds.w, bounds.h});
+        else
+            playContent(layer, player);
+
         player.flush();
     }
 
@@ -480,16 +985,198 @@ void ComponentHost::renderLayer(Layer& layer, GPU::Frame& frame)
 
     layer.markRendered();
     ++lastRenderedLayers;
+
+    // Rendered again on the next frame, with the mask the pass after this
+    // frame's walk produces. That onPaint sets the same geometry, which changes
+    // nothing, and the layer settles.
+    if (setByOnPaint)
+    {
+        layer.contentChanged();
+        repaint();
+    }
+}
+
+// The captured subtree's own recordings, played as the frame would have played
+// them, from where the content sits in the owner less the layer's corner. A
+// content that is hidden, or no longer below the owner, draws nothing.
+void ComponentHost::playContent(Layer& layer, DrawPlayer& player)
+{
+    auto& content = *layer.getContent();
+    auto bounds = layer.getBounds();
+    auto origin = Point {-bounds.x, -bounds.y};
+
+    auto* ancestor = content.getParentComponent();
+
+    for (; ancestor != nullptr && ancestor != &layer.owner;
+         ancestor = ancestor->getParentComponent())
+    {
+        if (!ancestor->isVisible())
+            return;
+
+        origin.x += ancestor->getBounds().x;
+        origin.y += ancestor->getBounds().y;
+    }
+
+    if (ancestor == nullptr)
+        return;
+
+    playSubtree(content, player, origin, {0.f, 0.f, bounds.w, bounds.h});
+}
+
+// A pass of the caller's own, onto the layer's texture and nothing else. The
+// tier's renderers are not involved, so neither is the surface size they
+// project from.
+void ComponentHost::renderOwnPass(Layer& layer, GPU::Frame& frame)
+{
+    auto descriptor = GPU::RenderPassDescriptor {};
+    descriptor.clearColor = Color::black(0.f);
+    descriptor.depthAction = GPU::DepthAction::Clear;
+
+    auto area = layer.getContentArea();
+
+    {
+        auto pass = frame.beginPass(layer.getTexture(), descriptor);
+        pass.setViewport(area);
+
+        layer.onRender(pass, area);
+    }
+
+    layer.markRendered();
+    ++lastRenderedLayers;
+}
+
+// The component's whole render(), with this frame pointed at the layer's
+// texture: what it records lands on this frame's command buffer, ahead of the
+// pass that composites it.
+//
+// The bounds are synced rather than set: setting them asks for a frame, and
+// this is the frame.
+bool ComponentHost::renderFrameLayer(Layer& layer,
+                                     GPU::Frame& frame,
+                                     const Rect& visibleLocal,
+                                     bool earlierLayerRendered)
+{
+    auto& component = *layer.frameComponent;
+
+    layer.syncFrameBounds(component.getLocalBounds());
+
+    if (component.selfDirty || earlierLayerRendered)
+        layer.contentChanged();
+
+    component.resumeIfContinuous();
+    component.setVisibility(visibleLocal);
+    component.collectGpuTime();
+
+    if (component.wasCulledLastFrame())
+    {
+        ++culledGPUComponentsThisWalk;
+        return false;
+    }
+
+    if (!layer.needsRendering(backingScale())
+        || !layer.ensureTexture(backingScale()))
+        return false;
+
+    {
+        auto& target = layer.getTexture();
+        auto redirect = GPU::Frame::Redirect {
+            frame, target, backingScale(), component.timingLabel()};
+        component.renderFrame(frame, target);
+    }
+
+    layer.markRendered();
+    ++lastRenderedLayers;
+    ++renderedGPUComponentsThisWalk;
+
+    return true;
+}
+
+void ComponentHost::markGPUComponentsHidden(Component& component)
+{
+    for (auto* layer: component.getLayers())
+    {
+        if (layer->frameComponent != nullptr)
+        {
+            layer->frameComponent->markHidden();
+            layer->frameComponent->collectGpuTime();
+            ++hiddenGPUComponentsThisWalk;
+        }
+    }
+
+    for (auto* child: component.getChildren())
+        markGPUComponentsHidden(*child);
+}
+
+void ComponentHost::dropLayerTextures(Component& component)
+{
+    for (auto* layer: component.getLayers())
+    {
+        layer->texture.reset();
+        layer->ready = false;
+        layer->dirty = true;
+    }
+
+    for (auto* child: component.getChildren())
+        dropLayerTextures(*child);
+}
+
+void ComponentHost::notifyDeviceRestored(Component& component)
+{
+    for (auto* layer: component.getLayers())
+        if (layer->frameComponent != nullptr)
+        {
+            layer->frameComponent->renderedTarget.reset();
+            layer->frameComponent->onDeviceRestored();
+        }
+
+    for (auto* child: component.getChildren())
+        notifyDeviceRestored(*child);
+}
+
+// Nothing made on the old device draws on the new one, so everything is made
+// again: the renderers and the atlas by the build resized() does, the glyph
+// and ramp textures on their first ask, the images as the tree
+// repaints and asks for them, and every layer as it renders.
+void ComponentHost::deviceRestored()
+{
+    shapes.reset();
+    meshes.reset();
+    images.reset();
+    layers.reset();
+    paths.reset();
+    masks.clear();
+    pathBatch.emplace();
+    paintPathBatch.emplace();
+    text.reset();
+    ramps.reset();
+    imageCache.clear();
+
+    lastPathScale = 0.f;
+    lastRecordScale = 0.f;
+
+    ComponentHost::resized();
+
+    if (root == nullptr)
+        return;
+
+    dropLayerTextures(*root);
+    markTreeDirty(*root);
+    markAllPathsDirty(*root);
+    notifyDeviceRestored(*root);
+
+    repaint();
 }
 
 // Every path whose geometry changed since the last frame, drawn into the shared
 // atlas on this frame's own command buffer.
 //
 // It has to be here, before beginPass: a compute pass and a render pass cannot
-// be open at once, and the render pass is what samples the atlas. Which is also
-// why a path is set from resized() or a value change and never from paint() --
-// by the time this runs, everything dirty for this frame is already known, so
-// the mask a component draws is this frame's rather than the last one's.
+// be open at once, and the render pass is what samples the atlas. And it runs
+// before the recording walk, so that a path set from resized() or a value
+// change -- the usual place -- has its mask before anything records its uv,
+// and a walk that moved the atlas can still be answered by recording again.
+// A path set inside paint() arrives after this, and is the business of
+// rasterizePathsSetWhilePainting.
 void ComponentHost::rasterizePaths(GPU::Frame& frame)
 {
     if (root == nullptr || !paths.has_value())
@@ -511,22 +1198,33 @@ void ComponentHost::rasterizePaths(GPU::Frame& frame)
 
     auto generationBefore = paths->generation();
 
+    // Room the tree no longer needs goes back before the walk, which then
+    // rasterizes everything into the smaller atlas -- the same answer a grow
+    // gets, a frame early rather than mid-walk.
+    paths->setRelocationAllowed(true);
+
+    if (paths->shrinkToFit())
+    {
+        markAllPathsDirty(*root);
+        masks.clear();
+    }
+
     auto walk = PathWalk {};
 
-    // Twice at most. The first pass may move the atlas under what it has already
-    // placed, and the second runs against the layout that came out of it. A
-    // third would only be needed if the whole tree's masks could not fit in one
-    // atlas at all, and then the honest outcome is that the ones that did not
-    // fit are missing rather than that the frame never ends.
-    for (auto attempt = 0; attempt < 2; ++attempt)
+    // Until a pass moves nothing. A pass may move the atlas under what it has
+    // already placed, and the next runs against the layout that came out of it.
+    // If the whole tree's masks cannot fit in one atlas at all, the honest
+    // outcome is that the ones that did not fit are missing rather than that the
+    // frame never ends.
+    for (auto attempt = 0; attempt < maximumPathPasses; ++attempt)
     {
-        // Which is only the honest outcome if the second pass is forbidden to
-        // move anything. A move there is unanswerable -- there is no third pass
-        // to rebuild what it displaced -- so a shape placed early would keep a
-        // uv into texels a later shape has since been handed, and draw that
+        // Which is only the honest outcome if the last pass is forbidden to
+        // move anything. A move there is unanswerable -- there is no pass after
+        // it to rebuild what it displaced -- so a shape placed early would keep
+        // a uv into texels a later shape has since been handed, and draw that
         // shape's coverage instead of its own. Wrong rather than missing, and
         // silent either way. Refused, the mask is simply absent and counted.
-        paths->setRelocationAllowed(attempt == 0);
+        paths->setRelocationAllowed(attempt < maximumPathPasses - 1);
 
         walk = PathWalk {};
 
@@ -534,8 +1232,8 @@ void ComponentHost::rasterizePaths(GPU::Frame& frame)
         // costs no GPU work at all: beginning the batch again is what throws it
         // away, where recording a dispatch per shape meant every one of them had
         // already been issued against a layout that no longer held.
-        pathBatch.begin(paths->getTexture());
-        rasterizeDirtyPaths(*root, pathBatch, walk);
+        pathBatch->begin(paths->getTexture());
+        rasterizeDirtyPaths(*root, *pathBatch, walk);
 
         if (!walk.atlasMoved)
             break;
@@ -554,10 +1252,10 @@ void ComponentHost::rasterizePaths(GPU::Frame& frame)
         masks.clear();
     }
 
-    if (!pathBatch.isEmpty())
+    if (!pathBatch->isEmpty())
     {
         auto compute = frame.beginCompute();
-        pathBatch.dispatch(compute);
+        pathBatch->dispatch(compute);
     }
 
     // The atlas grew or compacted, so every uv a component recorded points at
@@ -571,6 +1269,91 @@ void ComponentHost::rasterizePaths(GPU::Frame& frame)
     lastSharedMasks = walk.shared;
 
     reportDroppedPaths(walk.dropped);
+}
+
+// The paths a paint() set, drawn on the frame that set them.
+//
+// The pass above has run by the time anything paints, so a shape changed inside
+// paint() is caught here instead: after the recording walk and before the
+// frame's own pass, which is still a point where a compute pass can run. Its
+// component recorded a quad of the old mask -- or nothing, for a shape that had
+// none -- so rasterizing it marks the component, and the walk runs once more
+// to record it against the mask this produces. That second paint() sets the
+// same geometry, which costs a hash and changes nothing.
+//
+// The atlas may not move here. A move would leave every uv recorded this frame
+// pointing at somebody else's texels, and answering it would mean rasterizing
+// and recording the whole tree again; so a shape that does not fit waits for
+// the next frame's pass, which may move it, and that frame is asked for.
+//
+// And once only. A paint() that sets a different path every time it runs would
+// otherwise never let the frame end, so what it sets during the second walk is
+// left to the next frame, as a path set during a walk with no frame to answer
+// it is.
+//
+// A captured subtree has been recorded and its layer rendered before this, so
+// a shape set while recording one is rasterized and recorded here but reaches
+// the layer on the next frame -- the walk's ordinary answer to a captured
+// component painted outside its layer.
+bool ComponentHost::rasterizePathsSetWhilePainting(GPU::Frame& frame)
+{
+    if (!pathsSetWhilePainting || root == nullptr || !paths.has_value())
+        return false;
+
+    pathsSetWhilePainting = false;
+
+    paths->setRelocationAllowed(false);
+
+    auto walk = PathWalk {};
+    walk.deferDrops = true;
+
+    paintPathBatch->begin(paths->getTexture());
+    rasterizeDirtyPaths(*root, *paintPathBatch, walk);
+
+    if (!paintPathBatch->isEmpty())
+    {
+        auto compute = frame.beginCompute();
+        paintPathBatch->dispatch(compute);
+    }
+
+    lastMeshedPaths = walk.meshed;
+    lastSharedMasks = walk.shared;
+
+    reportDroppedPaths(walk.dropped);
+
+    if (walk.deferred > 0)
+        repaint();
+
+    recordTree();
+
+    if (pathsSetWhilePainting)
+    {
+        pathsSetWhilePainting = false;
+        markOwnersOfDirtyPaths(*root);
+        repaint();
+    }
+
+    return true;
+}
+
+void ComponentHost::markOwnersOfDirtyPaths(Component& component)
+{
+    // A hidden subtree keeps its dirty shapes, and the pass on the frame it is
+    // shown rasterizes them and marks their components then.
+    if (!component.isVisible())
+        return;
+
+    for (auto* shape: component.getPathShapes())
+    {
+        if (shape->isDirty() && !component.selfDirty)
+        {
+            component.selfDirty = true;
+            component.markAncestorsDirty();
+        }
+    }
+
+    for (auto* child: component.getChildren())
+        markOwnersOfDirtyPaths(*child);
 }
 
 // The atlas ran out and some masks are not on screen. Reported on the change
@@ -619,9 +1402,10 @@ void ComponentHost::render(GPU::Frame& frame)
     }
 
     // Before the recording walk, and that is the order rather than an accident:
-    // a path is set from resized() or from a value changing, never from paint(),
-    // so everything dirty is already known -- and a walk that moved the atlas
-    // has to be answered by re-recording the uvs before anything records them.
+    // a path set from resized() or from a value changing is already known, and
+    // a walk that moved the atlas has to be answered by re-recording the uvs
+    // before anything records them. A path set from paint() is not known yet,
+    // and is rasterized after the walk instead -- see below.
     rasterizePaths(frame);
 
     // After the masks: a layer's content is drawn out of the same atlas
@@ -635,7 +1419,21 @@ void ComponentHost::render(GPU::Frame& frame)
     // there being nothing to tell it the layer had arrived.
     renderLayers(frame);
 
+    // A captured subtree is recorded as its layer renders, so what was painted
+    // there is this frame's painting as much as what the walk paints.
+    auto paintedForLayers = paintedThisWalk;
+
     recordTree();
+
+    auto painted = paintedForLayers + lastPaintedComponents;
+
+    // Whatever the walk's paint() calls set, rasterized before the pass opens,
+    // and the components that set it recorded again against their new masks --
+    // so a path set from paint() is drawn on this frame rather than the next.
+    if (rasterizePathsSetWhilePainting(frame))
+        painted += lastPaintedComponents;
+
+    lastPaintedComponents = painted;
 
     text->setViewport({bounds.w, bounds.h}, backingScale());
     text->begin();
@@ -669,11 +1467,17 @@ MouseEvent ComponentHost::makeEvent(const Component& target,
     result.position = target.rootPointToLocal(event.pos);
     result.downPosition = target.rootPointToLocal(dragOrigin);
     result.delta = event.delta;
+    result.rawDelta = event.rawDelta;
+    result.pressure = event.pressure;
+    result.scrollPhase = event.scrollPhase;
     result.button = event.button;
     result.modifiers = event.modifiers;
     result.clickCount = event.clickCount;
     result.wheelDelta = event.delta;
     result.preciseWheel = event.preciseScrolling;
+    result.magnifyScale = event.magnifyScale;
+    result.fromTouch = event.fromTouch;
+    result.timestamp = event.timestamp;
 
     return result;
 }
@@ -696,12 +1500,17 @@ void ComponentHost::setHoveredComponent(Component* component,
     {
         hoveredComponent->mouseOver = true;
         hoveredComponent->mouseEnter(makeEvent(*hoveredComponent, event));
+    }
+
+    updateMouseCursor();
+}
+
+void ComponentHost::updateMouseCursor()
+{
+    if (hoveredComponent != nullptr)
         setMouseCursor(hoveredComponent->getMouseCursor());
-    }
     else
-    {
         setMouseCursor(eacp::Graphics::MouseCursor::Default);
-    }
 }
 
 void ComponentHost::updateHover(Component* target,
@@ -727,10 +1536,16 @@ void ComponentHost::setFocusedComponent(Component* component)
     if (previous != nullptr)
         previous->focusLost();
 
-    if (focusedComponent != nullptr)
+    if (focusedComponent == nullptr)
     {
-        // The native view, not the component: what the window hands keys to is
+        setWantsTextInput(false);
+    }
+    else
+    {
+        // Set without being applied, so the one focus() below applies it. The
+        // native view, not the component: what the window hands keys to is
         // this one view, and it can only pass them on if it has them.
+        getProperties().wantsTextInput = focusedComponent->wantsTextInput();
         focus();
         focusedComponent->focusGained();
     }
@@ -738,7 +1553,7 @@ void ComponentHost::setFocusedComponent(Component* component)
     repaint();
 }
 
-void ComponentHost::moveFocusToPressed(Component* pressed)
+Component* ComponentHost::moveFocusToPressed(Component* pressed)
 {
     for (auto* current = pressed; current != nullptr;
          current = current->getParentComponent())
@@ -746,9 +1561,20 @@ void ComponentHost::moveFocusToPressed(Component* pressed)
         if (current->getWantsKeyboardFocus())
         {
             setFocusedComponent(current);
-            return;
+            return current;
         }
     }
+
+    return nullptr;
+}
+
+void ComponentHost::focusTapped(Component* pressed)
+{
+    auto* before = focusedComponent;
+    auto* focused = moveFocusToPressed(pressed);
+
+    if (focused != nullptr && focused == before && focused->wantsTextInput())
+        focus();
 }
 
 bool ComponentHost::dispatchKey(const eacp::Graphics::KeyEvent& event, bool isDown)
@@ -789,58 +1615,164 @@ bool ComponentHost::moveFocusByTab(const eacp::Graphics::KeyEvent& event)
 
 void ComponentHost::keyDown(const eacp::Graphics::KeyEvent& event)
 {
-    if (root == nullptr)
-        return;
-
     // The tree first, traversal second: a component that wants Tab for itself
     // says so by consuming it, which is the same verdict every other key is
     // decided by rather than a second mechanism.
-    if (dispatchKey(event, true))
+    if (root != nullptr && (dispatchKey(event, true) || moveFocusByTab(event)))
         return;
 
-    moveFocusByTab(event);
+    passKeyOn();
 }
 
 void ComponentHost::keyUp(const eacp::Graphics::KeyEvent& event)
 {
-    if (root != nullptr)
-        dispatchKey(event, false);
+    if (root == nullptr || !dispatchKey(event, false))
+        passKeyOn();
 }
 
-void ComponentHost::mouseDown(const eacp::Graphics::MouseEvent& event)
+Component*
+    ComponentHost::findTouchInterceptor(Component* from,
+                                        const eacp::Graphics::MouseEvent& event)
+{
+    for (auto* current = from; current != nullptr;
+         current = current->getParentComponent())
+    {
+        if (current->interceptsTouch(makeEvent(*current, event)))
+            return current;
+    }
+
+    return nullptr;
+}
+
+void ComponentHost::handTouchTo(Component& interceptor,
+                                const eacp::Graphics::MouseEvent& event)
+{
+    if (mouseDownTarget != nullptr)
+        mouseDownTarget->mouseCancel(makeEvent(*mouseDownTarget, event));
+
+    touch.settled = true;
+    touch.handedOff = true;
+    mouseDownTarget = &interceptor;
+
+    // The gesture is the finger's, not the pressed component's, so nothing
+    // under it should go on looking hovered.
+    setHoveredComponent(nullptr, event);
+
+    auto atDown = event;
+    atDown.pos = dragOrigin;
+    atDown.timestamp = touch.downTime;
+
+    interceptor.mouseDown(makeEvent(interceptor, atDown));
+}
+
+void ComponentHost::settleTouchDrag(const eacp::Graphics::MouseEvent& event)
+{
+    if (!touch.active || touch.settled || mouseDownTarget == nullptr)
+        return;
+
+    if (mouseDownTarget->claimsTouchDrag(makeEvent(*mouseDownTarget, event)))
+    {
+        touch.settled = true;
+        return;
+    }
+
+    auto* above = mouseDownTarget->getParentComponent();
+
+    if (auto* interceptor = findTouchInterceptor(above, event))
+        handTouchTo(*interceptor, event);
+}
+
+bool ComponentHost::wasTouchTap(const eacp::Graphics::MouseEvent& event) const
+{
+    return touch.active && !touch.handedOff
+           && isWithinTouchSlop(dragOrigin, event.pos);
+}
+
+void ComponentHost::mouseDown(const eacp::Graphics::MouseEvent& hostEvent)
 {
     if (root == nullptr)
         return;
 
+    auto event = inRootSpace(hostEvent);
+
     dragOrigin = event.pos;
     lastMousePosition = event.pos;
+    pressClickCount = event.clickCount;
+
+    touch = {event.fromTouch, false, event.timestamp};
 
     mouseDownTarget = root->getComponentAt(event.pos);
 
+    // A finger landing on a list that is still coasting stops it, and is not a
+    // tap on whatever the list happens to be carrying past -- nor on the list,
+    // so it moves no focus either. The pressed component is asked too, since
+    // the finger may have landed on the list itself.
+    if (touch.active)
+    {
+        if (auto* interceptor = findTouchInterceptor(mouseDownTarget, event))
+        {
+            touch.settled = true;
+            touch.handedOff = true;
+            mouseDownTarget = interceptor;
+        }
+    }
+
     if (mouseDownTarget != nullptr)
     {
-        moveFocusToPressed(mouseDownTarget);
+        // A finger moves focus when it lifts, and only if it tapped: a press
+        // that becomes a scroll must not focus an editor and raise the keyboard.
+        if (!touch.active)
+            moveFocusToPressed(mouseDownTarget);
+
+        // Losing focus can delete the pressed component (a panel rebuilding its
+        // rows when a text box commits on blur), and componentDeleted then
+        // clears mouseDownTarget.
+        if (mouseDownTarget == nullptr)
+            return;
+
         setHoveredComponent(mouseDownTarget, event);
         mouseDownTarget->mouseDown(makeEvent(*mouseDownTarget, event));
     }
 }
 
-void ComponentHost::mouseDragged(const eacp::Graphics::MouseEvent& event)
+void ComponentHost::mouseDragged(const eacp::Graphics::MouseEvent& hostEvent)
 {
+    auto event = inRootSpace(hostEvent);
+
     lastMousePosition = event.pos;
+
+    settleTouchDrag(event);
 
     if (mouseDownTarget != nullptr)
         mouseDownTarget->mouseDrag(makeEvent(*mouseDownTarget, event));
 }
 
-void ComponentHost::mouseUp(const eacp::Graphics::MouseEvent& event)
+void ComponentHost::mouseUp(const eacp::Graphics::MouseEvent& hostEvent)
 {
+    auto event = inRootSpace(hostEvent);
+
     lastMousePosition = event.pos;
+
+    // Before the release, as a mouse focuses before its press, so a click
+    // handler that hands focus somewhere else keeps the last word.
+    if (wasTouchTap(event))
+        focusTapped(mouseDownTarget);
 
     if (mouseDownTarget != nullptr)
         mouseDownTarget->mouseUp(makeEvent(*mouseDownTarget, event));
 
+    // After the release, as JUCE sends it, and only to a target the release
+    // left alive: componentDeleted clears mouseDownTarget.
+    if (mouseDownTarget != nullptr && pressClickCount == 2)
+    {
+        auto doubleClick = makeEvent(*mouseDownTarget, event);
+        doubleClick.clickCount = pressClickCount;
+        mouseDownTarget->mouseDoubleClick(doubleClick);
+    }
+
     mouseDownTarget = nullptr;
+    pressClickCount = 1;
+    touch = {};
 
     // The pointer may have left the pressed component during the drag, so the
     // hover has to be recomputed from where it actually ended up.
@@ -848,24 +1780,28 @@ void ComponentHost::mouseUp(const eacp::Graphics::MouseEvent& event)
         setHoveredComponent(root->getComponentAt(event.pos), event);
 }
 
-void ComponentHost::mouseMoved(const eacp::Graphics::MouseEvent& event)
+void ComponentHost::mouseMoved(const eacp::Graphics::MouseEvent& hostEvent)
 {
     if (root == nullptr)
         return;
+
+    auto event = inRootSpace(hostEvent);
 
     lastMousePosition = event.pos;
     updateHover(root->getComponentAt(event.pos), event);
 }
 
-void ComponentHost::mouseExited(const eacp::Graphics::MouseEvent& event)
+void ComponentHost::mouseExited(const eacp::Graphics::MouseEvent& hostEvent)
 {
-    setHoveredComponent(nullptr, event);
+    setHoveredComponent(nullptr, inRootSpace(hostEvent));
 }
 
-void ComponentHost::mouseWheel(const eacp::Graphics::MouseEvent& event)
+void ComponentHost::mouseWheel(const eacp::Graphics::MouseEvent& hostEvent)
 {
     if (root == nullptr)
         return;
+
+    auto event = inRootSpace(hostEvent);
 
     // To whatever is under the pointer, then up the tree until something
     // consumes it -- a row inside a list does not scroll, but the list holding
@@ -879,5 +1815,236 @@ void ComponentHost::mouseWheel(const eacp::Graphics::MouseEvent& event)
 
         target = target->getParentComponent();
     }
+}
+
+void ComponentHost::mouseMagnify(const eacp::Graphics::MouseEvent& hostEvent)
+{
+    if (root == nullptr)
+        return;
+
+    auto event = inRootSpace(hostEvent);
+    auto* target = root->getComponentAt(event.pos);
+
+    while (target != nullptr)
+    {
+        if (target->mouseMagnify(makeEvent(*target, event)))
+            return;
+
+        target = target->getParentComponent();
+    }
+}
+
+Point ComponentHost::toRootSpace(Point position) const
+{
+    if (root == nullptr)
+        return position;
+
+    return {position.x - root->getBounds().x, position.y - root->getBounds().y};
+}
+
+Component* ComponentHost::findFileDropTarget(const Vector<std::string>& files,
+                                             Point positionInRoot) const
+{
+    if (root == nullptr || files.empty() || !root->isVisible()
+        || !root->hitTest(positionInRoot))
+        return nullptr;
+
+    auto* found = static_cast<Component*>(nullptr);
+    auto localPoint = positionInRoot;
+
+    for (auto* component = root; component != nullptr;
+         component = visibleChildAt(*component, localPoint))
+        if (asInterestedFileDropTarget(*component, files) != nullptr)
+            found = component;
+
+    return found;
+}
+
+void ComponentHost::setFileDragTarget(Component* target, Point positionInRoot)
+{
+    if (fileDragTarget == target)
+        return;
+
+    if (fileDragTarget != nullptr)
+        if (auto* previous = dynamic_cast<FileDropTarget*>(fileDragTarget))
+            previous->fileDragExit(fileDragFiles);
+
+    fileDragTarget = target;
+
+    if (fileDragTarget != nullptr)
+        if (auto* next = dynamic_cast<FileDropTarget*>(fileDragTarget))
+            next->fileDragEnter(fileDragFiles,
+                                fileDragTarget->rootPointToLocal(positionInRoot));
+}
+
+bool ComponentHost::updateFileDrag(const Vector<std::string>& files, Point position)
+{
+    auto positionInRoot = toRootSpace(position);
+    auto* target = findFileDropTarget(files, positionInRoot);
+
+    fileDragFiles = files;
+
+    if (target != fileDragTarget)
+    {
+        setFileDragTarget(target, positionInRoot);
+        return target != nullptr;
+    }
+
+    if (target == nullptr)
+        return false;
+
+    if (auto* current = dynamic_cast<FileDropTarget*>(target))
+        current->fileDragMove(files, target->rootPointToLocal(positionInRoot));
+
+    return true;
+}
+
+bool ComponentHost::fileDragEnter(const Vector<std::string>& files, Point position)
+{
+    return updateFileDrag(files, position);
+}
+
+bool ComponentHost::fileDragMove(const Vector<std::string>& files, Point position)
+{
+    return updateFileDrag(files, position);
+}
+
+void ComponentHost::fileDragExit()
+{
+    setFileDragTarget(nullptr, {});
+    fileDragFiles.clear();
+}
+
+void ComponentHost::filesDropped(const Vector<std::string>& files, Point position)
+{
+    auto positionInRoot = toRootSpace(position);
+    auto* target = findFileDropTarget(files, positionInRoot);
+
+    if (target != fileDragTarget)
+        setFileDragTarget(nullptr, positionInRoot);
+
+    fileDragTarget = nullptr;
+    fileDragFiles.clear();
+
+    if (target != nullptr)
+        if (auto* dropTarget = dynamic_cast<FileDropTarget*>(target))
+            dropTarget->filesDropped(files,
+                                     target->rootPointToLocal(positionInRoot));
+}
+
+Component* ComponentHost::getRootComponent() const
+{
+    return root;
+}
+
+const Font& ComponentHost::getFont() const
+{
+    return font;
+}
+
+void ComponentHost::setTheme(const Theme& themeToUse)
+{
+    theme = themeToUse;
+
+    // The two things the host draws with itself, taken only from a theme that
+    // holds them, so a theme of a few colours leaves the face and the backdrop
+    // as they were.
+    if (auto* face = theme.find(ThemeKeys::font))
+        setFont(*face);
+
+    if (auto* backdrop = theme.find(ThemeKeys::background))
+        background = *backdrop;
+
+    // Every widget recorded its colours from the theme it found, so all of them
+    // have to paint again, as for a change of face.
+    if (root != nullptr)
+        markTreeDirty(*root);
+
+    repaint();
+}
+
+const Theme& ComponentHost::getTheme() const
+{
+    return theme;
+}
+
+ImageCache& ComponentHost::getImageCache()
+{
+    return imageCache;
+}
+
+int ComponentHost::getCachedImageCount() const
+{
+    return imageCache.size();
+}
+
+int ComponentHost::getLastImageDrawCount() const
+{
+    return lastImageDraws;
+}
+
+int ComponentHost::getLastClipChangeCount() const
+{
+    return lastClipChanges;
+}
+
+int ComponentHost::getLastComponentCount() const
+{
+    return lastComponentCount;
+}
+
+int ComponentHost::getLastPaintedComponentCount() const
+{
+    return lastPaintedComponents;
+}
+
+int ComponentHost::getLastRendererSwitchCount() const
+{
+    return lastRendererSwitches;
+}
+
+int ComponentHost::getLastRenderedLayerCount() const
+{
+    return lastRenderedLayers;
+}
+
+int ComponentHost::getLastRenderedGPUComponentCount() const
+{
+    return lastRenderedGPUComponents;
+}
+
+int ComponentHost::getLastCulledGPUComponentCount() const
+{
+    return lastCulledGPUComponents;
+}
+
+int ComponentHost::getLastHiddenGPUComponentCount() const
+{
+    return lastHiddenGPUComponents;
+}
+
+int ComponentHost::getLastDroppedPathCount() const
+{
+    return lastDroppedPaths;
+}
+
+int ComponentHost::getLastMeshedPathCount() const
+{
+    return lastMeshedPaths;
+}
+
+int ComponentHost::getLastSharedMaskCount() const
+{
+    return lastSharedMasks;
+}
+
+Component* ComponentHost::getFocusedComponent() const
+{
+    return focusedComponent;
+}
+
+void ComponentHost::setTabMovesFocus(bool shouldMoveFocus)
+{
+    tabMovesFocus = shouldMoveFocus;
 }
 } // namespace eacp::UI

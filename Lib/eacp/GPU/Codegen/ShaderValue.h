@@ -1,10 +1,15 @@
 #pragma once
 
+#include "Forward.h"
 #include "ShaderGraph.h"
 #include "ShaderTypes.h"
 
 #include <cassert>
+#include <concepts>
 #include <initializer_list>
+#include <numbers>
+#include <type_traits>
+#include <utility>
 
 // The string-free EDSL surface. Float/Float2/Float3/Float4 are lightweight value
 // handles into a ShaderGraph: operators and the free float2/float3/float4()
@@ -13,23 +18,6 @@
 
 namespace eacp::GPU
 {
-struct Float;
-struct Float2;
-struct Float3;
-struct Float4;
-struct UInt;
-struct UInt2;
-struct UInt3;
-struct UInt4;
-struct Int;
-struct Int2;
-struct Int3;
-struct Int4;
-struct Bool;
-struct Bool2;
-struct Bool3;
-struct Bool4;
-
 namespace detail
 {
 struct ValueHandle
@@ -75,52 +63,7 @@ constexpr bool spellableAt(int width, const char* components)
     return true;
 }
 
-// The cross product of the component set with itself, once per swizzle width.
-// The action macro passed in is what makes one accessor out of a set of
-// components - declaring it inside Swizzles below, or defining it once the
-// vector types it returns are complete.
-#define EACP_SWIZZLE_PAIR_ROW(PAIR, a) PAIR(a, x) PAIR(a, y) PAIR(a, z) PAIR(a, w)
-
-#define EACP_SWIZZLE_TRIPLE_COLUMN(TRIPLE, a, b)                                    \
-    TRIPLE(a, b, x) TRIPLE(a, b, y) TRIPLE(a, b, z) TRIPLE(a, b, w)
-
-#define EACP_SWIZZLE_TRIPLE_ROW(TRIPLE, a)                                          \
-    EACP_SWIZZLE_TRIPLE_COLUMN(TRIPLE, a, x)                                        \
-    EACP_SWIZZLE_TRIPLE_COLUMN(TRIPLE, a, y)                                        \
-    EACP_SWIZZLE_TRIPLE_COLUMN(TRIPLE, a, z)                                        \
-    EACP_SWIZZLE_TRIPLE_COLUMN(TRIPLE, a, w)
-
-#define EACP_SWIZZLE_QUAD_ELEMENT(QUAD, a, b, c)                                    \
-    QUAD(a, b, c, x) QUAD(a, b, c, y) QUAD(a, b, c, z) QUAD(a, b, c, w)
-
-#define EACP_SWIZZLE_QUAD_COLUMN(QUAD, a, b)                                        \
-    EACP_SWIZZLE_QUAD_ELEMENT(QUAD, a, b, x)                                        \
-    EACP_SWIZZLE_QUAD_ELEMENT(QUAD, a, b, y)                                        \
-    EACP_SWIZZLE_QUAD_ELEMENT(QUAD, a, b, z)                                        \
-    EACP_SWIZZLE_QUAD_ELEMENT(QUAD, a, b, w)
-
-#define EACP_SWIZZLE_QUAD_ROW(QUAD, a)                                              \
-    EACP_SWIZZLE_QUAD_COLUMN(QUAD, a, x)                                            \
-    EACP_SWIZZLE_QUAD_COLUMN(QUAD, a, y)                                            \
-    EACP_SWIZZLE_QUAD_COLUMN(QUAD, a, z)                                            \
-    EACP_SWIZZLE_QUAD_COLUMN(QUAD, a, w)
-
-// clang-format off
-#define EACP_SWIZZLES(ONE, PAIR, TRIPLE, QUAD)                                      \
-    ONE(x) ONE(y) ONE(z) ONE(w)                                                     \
-    EACP_SWIZZLE_PAIR_ROW(PAIR, x)                                                  \
-    EACP_SWIZZLE_PAIR_ROW(PAIR, y)                                                  \
-    EACP_SWIZZLE_PAIR_ROW(PAIR, z)                                                  \
-    EACP_SWIZZLE_PAIR_ROW(PAIR, w)                                                  \
-    EACP_SWIZZLE_TRIPLE_ROW(TRIPLE, x)                                              \
-    EACP_SWIZZLE_TRIPLE_ROW(TRIPLE, y)                                              \
-    EACP_SWIZZLE_TRIPLE_ROW(TRIPLE, z)                                              \
-    EACP_SWIZZLE_TRIPLE_ROW(TRIPLE, w)                                              \
-    EACP_SWIZZLE_QUAD_ROW(QUAD, x)                                                  \
-    EACP_SWIZZLE_QUAD_ROW(QUAD, y)                                                  \
-    EACP_SWIZZLE_QUAD_ROW(QUAD, z)                                                  \
-    EACP_SWIZZLE_QUAD_ROW(QUAD, w)
-// clang-format on
+#include "SwizzleGrid.h"
 
 // One vector family: the four widths a swizzle can land in and the graph types
 // that go with them. Naming the family is what lets one set of accessors serve
@@ -184,6 +127,15 @@ using Bools = Family<Bool,
                      ValueType::Bool3,
                      ValueType::Bool4>;
 
+using Halves = Family<Half,
+                      Half2,
+                      Half3,
+                      Half4,
+                      ValueType::Half,
+                      ValueType::Half2,
+                      ValueType::Half3,
+                      ValueType::Half4>;
+
 #define EACP_DECLARE_SWIZZLE_1(a)                                                   \
     typename Group::Component a() const                                             \
         requires(spellableAt(Width, #a));
@@ -205,10 +157,13 @@ using Bools = Family<Bool,
 // stay one node however it is written. Rebuilding .bgra as a constructor over
 // four extracted components would instead record the source subtree four times.
 //
-// Declared here and defined below, once the vector types are complete: a Float3
-// that returns a Float2 and a Float2 that returns a Float3 cannot both be
-// defined first, and a definition - unlike a declaration - needs its return
-// type complete the moment the class is instantiated.
+// Declared here and defined in ShaderValue.cpp, which explicitly instantiates
+// them for the twelve vector types below; a call elsewhere links against that
+// instantiation. A Float3 that returns a Float2 and a Float2 that returns a
+// Float3 cannot both be defined first, and keeping the 340 bodies out of the
+// header spares every includer from parsing them. There is deliberately no
+// `extern template` here: declaring the instantiation makes every includer
+// check all 4080 constraints up front, which costs more than the bodies did.
 template <typename Group, int Width>
 struct Swizzles : ValueHandle
 {
@@ -222,6 +177,13 @@ struct Swizzles : ValueHandle
 #undef EACP_DECLARE_SWIZZLE_2
 #undef EACP_DECLARE_SWIZZLE_3
 #undef EACP_DECLARE_SWIZZLE_4
+#undef EACP_SWIZZLES
+#undef EACP_SWIZZLE_PAIR_ROW
+#undef EACP_SWIZZLE_TRIPLE_COLUMN
+#undef EACP_SWIZZLE_TRIPLE_ROW
+#undef EACP_SWIZZLE_QUAD_ELEMENT
+#undef EACP_SWIZZLE_QUAD_COLUMN
+#undef EACP_SWIZZLE_QUAD_ROW
 } // namespace detail
 
 struct Float : detail::ValueHandle
@@ -318,79 +280,259 @@ struct Bool4 : detail::Swizzles<detail::Bools, 4>
 {
 };
 
+// WGSL's f16: a float family of its own, with every operator and every float
+// built-in WGSL defines on f16 - so not the derivatives, the packs or
+// quantizeToF16, which are f32 only, nor eacp's own erf/erfc/saturatingTanh/
+// log10. A Half never mixes with a Float in one operation, as WGSL has no
+// implicit conversion between them; toHalf() and toFloat() cross. A float
+// literal beside a Half is an f16 literal, rounded to the nearest half.
+//
+// Every operation's result is rounded to f16: Metal and GLSL compute in half
+// natively, HLSL - whose FXC SM5 has no 16-bit type - computes in float and
+// rounds each result to the nearest half, and the CPU executor does what
+// HLSL does. Gated on Device::supportsShaderFloat16(); a program using one on
+// a device without it is refused. A Half crosses neither the uniform block nor
+// a varying, and is no vertex attribute; HalfInputBuffer and HalfOutputBuffer
+// are how f16 data reaches a kernel.
+struct Half : detail::ValueHandle
+{
+};
+
+struct Half2 : detail::Swizzles<detail::Halves, 2>
+{
+};
+
+struct Half3 : detail::Swizzles<detail::Halves, 3>
+{
+};
+
+struct Half4 : detail::Swizzles<detail::Halves, 4>
+{
+};
+
 namespace detail
 {
-#define EACP_DEFINE_SWIZZLE_1(a)                                                    \
-    template <typename Group, int Width>                                            \
-    typename Group::Component Swizzles<Group, Width>::a() const                     \
-        requires(spellableAt(Width, #a))                                            \
-    {                                                                               \
-        return swizzle<typename Group::Component>(Group::componentType, #a);        \
+template <int Width, bool IsHalf = false>
+struct FloatVectorOfWidth;
+
+template <>
+struct FloatVectorOfWidth<2>
+{
+    using type = Float2;
+};
+
+template <>
+struct FloatVectorOfWidth<3>
+{
+    using type = Float3;
+};
+
+template <>
+struct FloatVectorOfWidth<4>
+{
+    using type = Float4;
+};
+
+template <>
+struct FloatVectorOfWidth<2, true>
+{
+    using type = Half2;
+};
+
+template <>
+struct FloatVectorOfWidth<3, true>
+{
+    using type = Half3;
+};
+
+template <>
+struct FloatVectorOfWidth<4, true>
+{
+    using type = Half4;
+};
+
+// A matrix of Columns columns, each a vector of Rows, over f32 or f16. No
+// swizzles; its operations are matrix * vector, vector * matrix and matrix *
+// matrix, which record a Mul node so the emitter can spell it per-backend, the
+// elementwise sum and difference, the scale by a scalar, and the column read
+// here.
+template <int Columns, int Rows, bool IsHalf = false>
+struct MatrixHandle : ValueHandle
+{
+    static constexpr int columns = Columns;
+    static constexpr int rows = Rows;
+    static constexpr bool isHalf = IsHalf;
+    using Column = typename FloatVectorOfWidth<Rows, IsHalf>::type;
+
+    // Column `index`, WGSL's m[i]. A literal is checked here; an Int or a UInt
+    // is clamped into the columns, so every backend reads the same column for
+    // one out of range.
+    Column operator[](const Int& index) const { return columnAt(index.node); }
+    Column operator[](const UInt& index) const { return columnAt(index.node); }
+
+    Column operator[](int index) const
+    {
+        assert(index >= 0 && index < Columns
+               && "eacp: a matrix has no column at that index");
+        return columnAt(graph->addIntConstant(index));
     }
 
-#define EACP_DEFINE_SWIZZLE_2(a, b)                                                 \
-    template <typename Group, int Width>                                            \
-    typename Group::Pair Swizzles<Group, Width>::a##b() const                       \
-        requires(spellableAt(Width, #a #b))                                         \
-    {                                                                               \
-        return swizzle<typename Group::Pair>(Group::pairType, #a #b);               \
+    Column columnAt(int indexNode) const
+    {
+        auto result = Column {};
+        result.graph = graph;
+        result.node = graph->addMatrixColumn(node, indexNode);
+        return result;
     }
-
-#define EACP_DEFINE_SWIZZLE_3(a, b, c)                                              \
-    template <typename Group, int Width>                                            \
-    typename Group::Triple Swizzles<Group, Width>::a##b##c() const                  \
-        requires(spellableAt(Width, #a #b #c))                                      \
-    {                                                                               \
-        return swizzle<typename Group::Triple>(Group::tripleType, #a #b #c);        \
-    }
-
-#define EACP_DEFINE_SWIZZLE_4(a, b, c, d)                                           \
-    template <typename Group, int Width>                                            \
-    typename Group::Quad Swizzles<Group, Width>::a##b##c##d() const                 \
-        requires(spellableAt(Width, #a #b #c #d))                                   \
-    {                                                                               \
-        return swizzle<typename Group::Quad>(Group::quadType, #a #b #c #d);         \
-    }
-
-EACP_SWIZZLES(EACP_DEFINE_SWIZZLE_1,
-              EACP_DEFINE_SWIZZLE_2,
-              EACP_DEFINE_SWIZZLE_3,
-              EACP_DEFINE_SWIZZLE_4)
-
-#undef EACP_DEFINE_SWIZZLE_1
-#undef EACP_DEFINE_SWIZZLE_2
-#undef EACP_DEFINE_SWIZZLE_3
-#undef EACP_DEFINE_SWIZZLE_4
-#undef EACP_SWIZZLES
-#undef EACP_SWIZZLE_PAIR_ROW
-#undef EACP_SWIZZLE_TRIPLE_COLUMN
-#undef EACP_SWIZZLE_TRIPLE_ROW
-#undef EACP_SWIZZLE_QUAD_ELEMENT
-#undef EACP_SWIZZLE_QUAD_COLUMN
-#undef EACP_SWIZZLE_QUAD_ROW
+};
 } // namespace detail
 
-// The square matrix values. No swizzles; their operations are matrix * vector
-// and matrix * matrix, which record a Mul node so the emitter can spell it
-// per-backend.
+// The float matrices, WGSL's matCxR: Float2x3 is two Float3 columns, which MSL
+// and GLSL spell the same and HLSL, rows first, spells float3x2.
 //
-// Float2x2 and Float3x3 are shader-local values only - the 2D rotation a
-// procedural shader builds inline, the tangent basis a lighting term assembles
-// - and ShaderBuilder refuses them as uniforms: MSL and HLSL pack them to
-// different sizes inside the value itself, which the uniform block's padding
-// cannot bridge. See UniformLayout.h. A Float4x4, which both languages agree
-// on, is the matrix to send from the CPU.
-struct Float2x2 : detail::ValueHandle
+// Every shape crosses from the CPU as a uniform, as its columns one after
+// another (CpuValueOf); the upload walk lays each column at a 16-byte stride,
+// which is where std140, an HLSL cbuffer and MSL - a two-row one through float4
+// columns - all read them. See UniformLayout.h.
+struct Float2x2 : detail::MatrixHandle<2, 2>
 {
 };
 
-struct Float3x3 : detail::ValueHandle
+struct Float3x3 : detail::MatrixHandle<3, 3>
 {
 };
 
-struct Float4x4 : detail::ValueHandle
+struct Float4x4 : detail::MatrixHandle<4, 4>
 {
 };
+
+struct Float2x3 : detail::MatrixHandle<2, 3>
+{
+};
+
+struct Float2x4 : detail::MatrixHandle<2, 4>
+{
+};
+
+struct Float3x2 : detail::MatrixHandle<3, 2>
+{
+};
+
+struct Float3x4 : detail::MatrixHandle<3, 4>
+{
+};
+
+struct Float4x2 : detail::MatrixHandle<4, 2>
+{
+};
+
+struct Float4x3 : detail::MatrixHandle<4, 3>
+{
+};
+
+// The f16 matrices, WGSL's matCxR<f16>: the same shapes, operations and
+// spellings with half for float (MSL half2x3, GLSL f16mat2x3; HLSL holds them
+// in float3x2 and rounds every result, as it does a Half). None crosses as a
+// uniform.
+struct Half2x2 : detail::MatrixHandle<2, 2, true>
+{
+};
+
+struct Half3x3 : detail::MatrixHandle<3, 3, true>
+{
+};
+
+struct Half4x4 : detail::MatrixHandle<4, 4, true>
+{
+};
+
+struct Half2x3 : detail::MatrixHandle<2, 3, true>
+{
+};
+
+struct Half2x4 : detail::MatrixHandle<2, 4, true>
+{
+};
+
+struct Half3x2 : detail::MatrixHandle<3, 2, true>
+{
+};
+
+struct Half3x4 : detail::MatrixHandle<3, 4, true>
+{
+};
+
+struct Half4x2 : detail::MatrixHandle<4, 2, true>
+{
+};
+
+struct Half4x3 : detail::MatrixHandle<4, 3, true>
+{
+};
+
+namespace detail
+{
+template <int Columns, int Rows, bool IsHalf = false>
+struct MatrixOfShape;
+
+#define EACP_MATRIX_SHAPE(Matrix, Columns, Rows, IsHalf)                            \
+    template <>                                                                     \
+    struct MatrixOfShape<Columns, Rows, IsHalf>                                     \
+    {                                                                               \
+        using type = Matrix;                                                        \
+    };
+
+EACP_MATRIX_SHAPE(Float2x2, 2, 2, false)
+EACP_MATRIX_SHAPE(Float3x3, 3, 3, false)
+EACP_MATRIX_SHAPE(Float4x4, 4, 4, false)
+EACP_MATRIX_SHAPE(Float2x3, 2, 3, false)
+EACP_MATRIX_SHAPE(Float2x4, 2, 4, false)
+EACP_MATRIX_SHAPE(Float3x2, 3, 2, false)
+EACP_MATRIX_SHAPE(Float3x4, 3, 4, false)
+EACP_MATRIX_SHAPE(Float4x2, 4, 2, false)
+EACP_MATRIX_SHAPE(Float4x3, 4, 3, false)
+EACP_MATRIX_SHAPE(Half2x2, 2, 2, true)
+EACP_MATRIX_SHAPE(Half3x3, 3, 3, true)
+EACP_MATRIX_SHAPE(Half4x4, 4, 4, true)
+EACP_MATRIX_SHAPE(Half2x3, 2, 3, true)
+EACP_MATRIX_SHAPE(Half2x4, 2, 4, true)
+EACP_MATRIX_SHAPE(Half3x2, 3, 2, true)
+EACP_MATRIX_SHAPE(Half3x4, 3, 4, true)
+EACP_MATRIX_SHAPE(Half4x2, 4, 2, true)
+EACP_MATRIX_SHAPE(Half4x3, 4, 3, true)
+
+#undef EACP_MATRIX_SHAPE
+} // namespace detail
+
+template <int Columns, int Rows>
+using MatrixOf = typename detail::MatrixOfShape<Columns, Rows>::type;
+
+template <int Columns, int Rows>
+using HalfMatrixOf = typename detail::MatrixOfShape<Columns, Rows, true>::type;
+
+template <int Columns, int Rows, bool IsHalf>
+using MatrixOfFamily = typename detail::MatrixOfShape<Columns, Rows, IsHalf>::type;
+
+template <int Width>
+using FloatVectorOf = typename detail::FloatVectorOfWidth<Width>::type;
+
+template <int Width>
+using HalfVectorOf = typename detail::FloatVectorOfWidth<Width, true>::type;
+
+template <int Width, bool IsHalf>
+using VectorOfFamily = typename detail::FloatVectorOfWidth<Width, IsHalf>::type;
+
+// A matrix handle or a type derived from one, a Uniform<Float2x3> among them.
+template <typename T>
+concept ShaderMatrixLike = requires {
+    T::columns;
+    T::rows;
+    T::isHalf;
+} && std::derived_from<T, detail::MatrixHandle<T::columns, T::rows, T::isHalf>>;
+
+// The matrix handle T stands in for.
+template <ShaderMatrixLike T>
+using MatrixBase = MatrixOfFamily<T::columns, T::rows, T::isHalf>;
 
 // A 2D texture declared by the shader, identified by its slot rather than an
 // expression node: it is not a value, its one operation is sample(). Sampling
@@ -403,13 +545,7 @@ struct Texture2D
     int slot = -1;
 };
 
-inline Float4 sample(const Texture2D& texture, const Float2& coordinates)
-{
-    auto result = Float4 {};
-    result.graph = texture.graph;
-    result.node = texture.graph->addSample(texture.slot, coordinates.node);
-    return result;
-}
+Float4 sample(const Texture2D& texture, const Float2& coordinates);
 
 // A cube texture declared by the shader: six square faces, sampled with a
 // direction out of the cube's centre rather than with a coordinate on an image.
@@ -429,13 +565,7 @@ struct TextureCube
 // largest component's axis and sign, and where in it by the other two divided by
 // that component - so a reflection vector goes in exactly as the arithmetic
 // produced it, and a normalize() before this would change nothing but the cost.
-inline Float4 sample(const TextureCube& texture, const Float3& direction)
-{
-    auto result = Float4 {};
-    result.graph = texture.graph;
-    result.node = texture.graph->addSample(texture.slot, direction.node);
-    return result;
-}
+Float4 sample(const TextureCube& texture, const Float3& direction);
 
 // The depth buffer of a render target, declared as a slot like the two above and
 // taking its slot from the same counter - but bound with
@@ -462,13 +592,66 @@ struct TextureDepth2D
 // single channel, and a Float4 here would be three components the hardware never
 // produced. What comes back is the window-space depth the pass wrote - 0 at the
 // near plane, 1 at the far one, after whatever depth range the viewport set.
-inline Float sample(const TextureDepth2D& texture, const Float2& coordinates)
+Float sample(const TextureDepth2D& texture, const Float2& coordinates);
+
+// A TwoDArray texture, sampled at a coordinate within one layer. Bound like a
+// Texture2D, with RenderPass::setFragmentTexture.
+struct Texture2DArray
 {
-    auto result = Float {};
-    result.graph = texture.graph;
-    result.node = texture.graph->addDepthSample(texture.slot, coordinates.node);
-    return result;
-}
+    ShaderGraph* graph = nullptr;
+    int slot = -1;
+};
+
+// The whole depth plane of a TwoDArray render target: the cascades of a shadow
+// map in one bind, RenderPass::setFragmentDepthTexture of the target, where a
+// TextureDepth2D takes one layer of it through setFragmentDepthTextureSlice.
+struct TextureDepth2DArray
+{
+    ShaderGraph* graph = nullptr;
+    int slot = -1;
+};
+
+// The layer is an index: a Float one is rounded to the nearest (even) layer on
+// every backend, and one outside the array is undefined on Metal, where the
+// other two clamp it.
+Float4 sample(const Texture2DArray& texture,
+              const Float2& coordinates,
+              const Int& layer);
+Float4 sample(const Texture2DArray& texture,
+              const Float2& coordinates,
+              const Float& layer);
+Float4 sample(const Texture2DArray& texture, const Float2& coordinates, int layer);
+
+Float sample(const TextureDepth2DArray& texture,
+             const Float2& coordinates,
+             const Int& layer);
+Float sample(const TextureDepth2DArray& texture,
+             const Float2& coordinates,
+             const Float& layer);
+Float sample(const TextureDepth2DArray& texture,
+             const Float2& coordinates,
+             int layer);
+
+// A shadow lookup: 1 where `reference <= stored depth`, 0 where not, and with a
+// Linear sampling the fraction of the 2x2 footprint that passes - the hardware
+// PCF tap. The texture must be declared with TextureCompare::LessEqual, which
+// is also what makes sample() unavailable on it: GLSL's shadow sampler has no
+// plain read.
+Float sampleCompare(const TextureDepth2D& texture,
+                    const Float2& coordinates,
+                    const Float& reference);
+Float sampleCompare(const TextureDepth2DArray& texture,
+                    const Float2& coordinates,
+                    const Int& layer,
+                    const Float& reference);
+Float sampleCompare(const TextureDepth2DArray& texture,
+                    const Float2& coordinates,
+                    const Float& layer,
+                    const Float& reference);
+Float sampleCompare(const TextureDepth2DArray& texture,
+                    const Float2& coordinates,
+                    int layer,
+                    const Float& reference);
 
 // Sampling at a mip level the shader chooses rather than the one the hardware
 // derives from the neighbouring fragments. Two things need this: a sample taken
@@ -476,30 +659,15 @@ inline Float sample(const TextureDepth2D& texture, const Float2& coordinates)
 // fragments - and a deliberate blur, which walks up the pyramid on purpose.
 //
 // A texture with one level ignores the level, since there is nothing else to
-// read; GPU::Texture has no mips yet, so that is every texture today.
-inline Float4
-    sample(const Texture2D& texture, const Float2& coordinates, const Float& level)
-{
-    auto result = Float4 {};
-    result.graph = texture.graph;
-    result.node =
-        texture.graph->addSample(texture.slot, coordinates.node, level.node);
-    return result;
-}
+// read; one with a mip chain reads the level asked for.
+Float4
+    sample(const Texture2D& texture, const Float2& coordinates, const Float& level);
 
 // The level is a literal far more often than not - a shader reaching for this
 // usually wants the top of the pyramid and nothing else - and a plain float has
 // no graph to record itself into. The texture carries one, so this spells what
 // the caller would otherwise need a ShaderBuilder in scope to anchor.
-inline Float4
-    sample(const Texture2D& texture, const Float2& coordinates, float level)
-{
-    auto result = Float4 {};
-    result.graph = texture.graph;
-    result.node = texture.graph->addSample(
-        texture.slot, coordinates.node, texture.graph->addConstant(level));
-    return result;
-}
+Float4 sample(const Texture2D& texture, const Float2& coordinates, float level);
 
 // One texel, addressed in texels rather than in the [0, 1] the sampler works
 // in, and read without it: no filtering, no wrap, no interpolation. A
@@ -508,28 +676,17 @@ inline Float4
 // An Int2 is what a texel index is, and what GLSL's texelFetch takes. The
 // Float2 form stays because a shader usually has the coordinate in hand as one:
 // it truncates towards zero, exactly as GLSL's ivec2 conversion does.
-inline Float4 fetch(const Texture2D& texture, const Int2& coordinates)
-{
-    auto result = Float4 {};
-    result.graph = texture.graph;
-    result.node = texture.graph->addFetch(texture.slot, coordinates.node);
-    return result;
-}
+Float4 fetch(const Texture2D& texture, const Int2& coordinates);
 
-inline Float4 fetch(const Texture2D& texture, const Float2& coordinates)
-{
-    auto result = Float4 {};
-    result.graph = texture.graph;
-    result.node = texture.graph->addFetch(texture.slot, coordinates.node);
-    return result;
-}
+Float4 fetch(const Texture2D& texture, const Float2& coordinates);
 
 // A 2D texture a kernel writes. Like Texture2D it is slot-identified rather
 // than an expression node, and like an OutputBuffer its one operation is the
 // store recorded via ShaderBuilder::write - there is nothing to read back from
 // one, on either backend. Bind the matching GPU::Texture, created with
 // TextureDescriptor::computeWrite, at the same slot
-// (ComputePass::setOutputTexture).
+// (ComputePass::setOutputTexture). StorageTextures.h has the rest of WGSL's
+// storage textures: read and read-write, arrays, volumes, integer formats.
 struct WritableTexture2D
 {
     ShaderGraph* graph = nullptr;
@@ -554,101 +711,6 @@ struct ThreadPosition3
     UInt y;
     UInt z;
 };
-
-namespace detail
-{
-// One element of a storage buffer, whichever way the kernel declared it. Both
-// backends subscript the binding they were given, so a read is the same node
-// and the same emitted text for an input and for an output.
-template <typename T>
-T readBufferElement(ShaderGraph* graph, int slot, const UInt& index)
-{
-    auto result = T {};
-    result.graph = graph;
-    result.node = graph->addBufferRead(slot, index.node);
-    return result;
-}
-
-// A literal element index, anchored on the buffer's own graph - the same
-// courtesy AtomicBuffer::load extends to its counter, and worth as much here: a
-// buffer holding one number, a scale or a total another kernel arrived at, is
-// addressed at element zero and nowhere else.
-inline UInt bufferIndex(ShaderGraph* graph, unsigned index)
-{
-    auto result = UInt {};
-    result.graph = graph;
-    result.node = graph->addUIntConstant(index);
-    return result;
-}
-
-// The first element of record `index` in a buffer of `count`-wide records,
-// which is the one index a vector read and its matching write share.
-inline int recordBase(ShaderGraph* graph, const UInt& index, int count)
-{
-    return graph->addBinary(
-        ValueType::UInt, '*', index.node, graph->addUIntConstant((unsigned) count));
-}
-
-// count consecutive elements starting at index * count, assembled into a
-// vector, as count separate subscripts. A buffer stays a run of floats on every
-// backend - this is arithmetic over the binding that already works, not a
-// retyped one - so what it costs is count scalar loads. See
-// ShaderBuilder::write for the store that lays the same layout down.
-//
-// What a *read-only* buffer takes instead is readBufferVectorLoad below. This
-// is what an output takes, and the difference is not a missing optimisation:
-// an output may hold what this very thread stored into it a statement ago, and
-// the subscript through the pointer that was written is what orders the two.
-// A load through a second pointer of another type has nothing saying it may not
-// be hoisted above the store.
-//
-// Which is also why one GPU::Buffer must not be bound to an input slot and an
-// output slot of the same kernel, as InputBuffer's own comment says: the
-// emitter orders a read against the stores to *its slot*, not against the
-// stores to whatever resource the slot was bound, so an input's packed load is
-// unordered against a write through the output slot that happens to name the
-// same buffer. A kernel computing in place declares one OutputBuffer and reads
-// that.
-template <typename T>
-T readBufferVector(
-    ShaderGraph* graph, int slot, const UInt& index, ValueType type, int count)
-{
-    auto base = recordBase(graph, index, count);
-
-    auto components = Vector<int> {};
-
-    for (auto i = 0; i < count; ++i)
-    {
-        auto element = i == 0
-                           ? base
-                           : graph->addBinary(ValueType::UInt,
-                                              '+',
-                                              base,
-                                              graph->addUIntConstant((unsigned) i));
-
-        components.add(graph->addBufferRead(slot, element));
-    }
-
-    auto result = T {};
-    result.graph = graph;
-    result.node = graph->addConstruct(type, std::move(components));
-    return result;
-}
-
-// The same run of elements as one node, which Metal makes one load of and the
-// other two print as exactly the construct above. Read-only buffers only.
-template <typename T>
-T readBufferVectorLoad(
-    ShaderGraph* graph, int slot, const UInt& index, ValueType type, int count)
-{
-    auto result = T {};
-    result.graph = graph;
-    result.node =
-        graph->addBufferVectorRead(slot, recordBase(graph, index, count), type);
-
-    return result;
-}
-} // namespace detail
 
 // Eight values out of one word, which is wider than any vector the three
 // languages share - none of them has a float8, and inventing one in the EDSL
@@ -710,18 +772,12 @@ struct Float4Quad
 // reads it.
 struct InputBuffer
 {
-    Float operator[](const UInt& index) const
-    {
-        return detail::readBufferElement<Float>(graph, slot, index);
-    }
+    Float operator[](const UInt& index) const;
 
     // A literal index, which is what a broadcast reads: the one element every
     // thread of a dispatch wants has no index to compute, and manufacturing one
     // through a var() would name a mutable local for a constant.
-    Float operator[](unsigned index) const
-    {
-        return (*this)[detail::bufferIndex(graph, index)];
-    }
+    Float operator[](unsigned index) const;
 
     // The vector reads, for a buffer whose elements are records rather than
     // single floats: read4(i) is elements 4i..4i+3 as a Float4, which is what a
@@ -740,39 +796,13 @@ struct InputBuffer
     // emitter's metalPackedVectorType.
     //
     // OutputBuffer's siblings stay scalar on every backend on purpose; the
-    // comment on readBufferVector says why.
-    Float2 read2(const UInt& index) const
-    {
-        return detail::readBufferVectorLoad<Float2>(
-            graph, slot, index, ValueType::Float2, 2);
-    }
-
-    Float3 read3(const UInt& index) const
-    {
-        return detail::readBufferVectorLoad<Float3>(
-            graph, slot, index, ValueType::Float3, 3);
-    }
-
-    Float4 read4(const UInt& index) const
-    {
-        return detail::readBufferVectorLoad<Float4>(
-            graph, slot, index, ValueType::Float4, 4);
-    }
-
-    Float2 read2(unsigned index) const
-    {
-        return read2(detail::bufferIndex(graph, index));
-    }
-
-    Float3 read3(unsigned index) const
-    {
-        return read3(detail::bufferIndex(graph, index));
-    }
-
-    Float4 read4(unsigned index) const
-    {
-        return read4(detail::bufferIndex(graph, index));
-    }
+    // comment on readBufferVector in ShaderValue.cpp says why.
+    Float2 read2(const UInt& index) const;
+    Float3 read3(const UInt& index) const;
+    Float4 read4(const UInt& index) const;
+    Float2 read2(unsigned index) const;
+    Float3 read3(unsigned index) const;
+    Float4 read4(unsigned index) const;
 
     // The fp16 reads, for a buffer whose elements are halves: readHalf counts
     // in halves, readHalf2 in the words that hold two of them, readHalf4 in
@@ -877,52 +907,19 @@ struct OutputBuffer
     //
     // It is also how a kernel computes in place: write(output, i, f(output[i]))
     // over the buffer it was handed, one binding and no second allocation.
-    Float operator[](const UInt& index) const
-    {
-        return detail::readBufferElement<Float>(graph, slot, index);
-    }
-
-    Float operator[](unsigned index) const
-    {
-        return (*this)[detail::bufferIndex(graph, index)];
-    }
+    Float operator[](const UInt& index) const;
+    Float operator[](unsigned index) const;
 
     // The record reads, pairing with the Float2/Float3/Float4 overloads of
     // ShaderBuilder::write on the same terms InputBuffer's do: the index counts
     // records, so a kernel reading back what it wrote spells the same index it
     // wrote at.
-    Float2 read2(const UInt& index) const
-    {
-        return detail::readBufferVector<Float2>(
-            graph, slot, index, ValueType::Float2, 2);
-    }
-
-    Float3 read3(const UInt& index) const
-    {
-        return detail::readBufferVector<Float3>(
-            graph, slot, index, ValueType::Float3, 3);
-    }
-
-    Float4 read4(const UInt& index) const
-    {
-        return detail::readBufferVector<Float4>(
-            graph, slot, index, ValueType::Float4, 4);
-    }
-
-    Float2 read2(unsigned index) const
-    {
-        return read2(detail::bufferIndex(graph, index));
-    }
-
-    Float3 read3(unsigned index) const
-    {
-        return read3(detail::bufferIndex(graph, index));
-    }
-
-    Float4 read4(unsigned index) const
-    {
-        return read4(detail::bufferIndex(graph, index));
-    }
+    Float2 read2(const UInt& index) const;
+    Float3 read3(const UInt& index) const;
+    Float4 read4(const UInt& index) const;
+    Float2 read2(unsigned index) const;
+    Float3 read3(unsigned index) const;
+    Float4 read4(unsigned index) const;
 
     ShaderGraph* graph = nullptr;
     int slot = -1;
@@ -936,53 +933,20 @@ struct OutputBuffer
 // 2^24.
 struct UIntInputBuffer
 {
-    UInt operator[](const UInt& index) const
-    {
-        return detail::readBufferElement<UInt>(graph, slot, index);
-    }
-
-    UInt operator[](unsigned index) const
-    {
-        return (*this)[detail::bufferIndex(graph, index)];
-    }
+    UInt operator[](const UInt& index) const;
+    UInt operator[](unsigned index) const;
 
     // The record reads, for a buffer whose elements are records of integers
     // rather than single ones: read4(i) is elements 4i..4i+3 as a UInt4. The
     // index is in records, not in elements - read4(i) and the matching
     // write(output, i, UInt4) address the same record - so a kernel never
     // spells the stride itself. One load on Metal, as InputBuffer's are.
-    UInt2 read2(const UInt& index) const
-    {
-        return detail::readBufferVectorLoad<UInt2>(
-            graph, slot, index, ValueType::UInt2, 2);
-    }
-
-    UInt3 read3(const UInt& index) const
-    {
-        return detail::readBufferVectorLoad<UInt3>(
-            graph, slot, index, ValueType::UInt3, 3);
-    }
-
-    UInt4 read4(const UInt& index) const
-    {
-        return detail::readBufferVectorLoad<UInt4>(
-            graph, slot, index, ValueType::UInt4, 4);
-    }
-
-    UInt2 read2(unsigned index) const
-    {
-        return read2(detail::bufferIndex(graph, index));
-    }
-
-    UInt3 read3(unsigned index) const
-    {
-        return read3(detail::bufferIndex(graph, index));
-    }
-
-    UInt4 read4(unsigned index) const
-    {
-        return read4(detail::bufferIndex(graph, index));
-    }
+    UInt2 read2(const UInt& index) const;
+    UInt3 read3(const UInt& index) const;
+    UInt4 read4(const UInt& index) const;
+    UInt2 read2(unsigned index) const;
+    UInt3 read3(unsigned index) const;
+    UInt4 read4(unsigned index) const;
 
     ShaderGraph* graph = nullptr;
     int slot = -1;
@@ -993,56 +957,117 @@ struct UIntOutputBuffer
     // What the element holds: what this thread stored into it earlier in the
     // kernel, or what the buffer was bound holding where it stored nothing -
     // read-after-write within one thread, on the terms OutputBuffer sets.
-    UInt operator[](const UInt& index) const
-    {
-        return detail::readBufferElement<UInt>(graph, slot, index);
-    }
-
-    UInt operator[](unsigned index) const
-    {
-        return (*this)[detail::bufferIndex(graph, index)];
-    }
+    UInt operator[](const UInt& index) const;
+    UInt operator[](unsigned index) const;
 
     // The record reads, pairing with the UInt2/UInt3/UInt4 overloads of
     // ShaderBuilder::write on the terms UIntInputBuffer's do: the index counts
     // records, so a kernel reading back what it wrote spells the same index it
     // wrote at.
-    UInt2 read2(const UInt& index) const
-    {
-        return detail::readBufferVector<UInt2>(
-            graph, slot, index, ValueType::UInt2, 2);
-    }
-
-    UInt3 read3(const UInt& index) const
-    {
-        return detail::readBufferVector<UInt3>(
-            graph, slot, index, ValueType::UInt3, 3);
-    }
-
-    UInt4 read4(const UInt& index) const
-    {
-        return detail::readBufferVector<UInt4>(
-            graph, slot, index, ValueType::UInt4, 4);
-    }
-
-    UInt2 read2(unsigned index) const
-    {
-        return read2(detail::bufferIndex(graph, index));
-    }
-
-    UInt3 read3(unsigned index) const
-    {
-        return read3(detail::bufferIndex(graph, index));
-    }
-
-    UInt4 read4(unsigned index) const
-    {
-        return read4(detail::bufferIndex(graph, index));
-    }
+    UInt2 read2(const UInt& index) const;
+    UInt3 read3(const UInt& index) const;
+    UInt4 read4(const UInt& index) const;
+    UInt2 read2(unsigned index) const;
+    UInt3 read3(unsigned index) const;
+    UInt4 read4(unsigned index) const;
 
     // A literal anchored on this buffer's own graph, as AtomicBuffer's is: an
     // id a kernel writes outright rather than computes.
-    UInt literal(unsigned value) const { return detail::bufferIndex(graph, value); }
+    UInt literal(unsigned value) const;
+
+    ShaderGraph* graph = nullptr;
+    int slot = -1;
+};
+
+// The signed siblings, WGSL's array<i32>: the same slots, binds and record
+// reads as the unsigned pair, on elements that are Int - an offset that may be
+// negative, a signed sample, a delta. Bound from int32s; the CPU executor's
+// Bindings::set takes a span of std::int32_t.
+struct IntInputBuffer
+{
+    Int operator[](const UInt& index) const;
+    Int operator[](unsigned index) const;
+
+    Int2 read2(const UInt& index) const;
+    Int3 read3(const UInt& index) const;
+    Int4 read4(const UInt& index) const;
+    Int2 read2(unsigned index) const;
+    Int3 read3(unsigned index) const;
+    Int4 read4(unsigned index) const;
+
+    ShaderGraph* graph = nullptr;
+    int slot = -1;
+};
+
+struct IntOutputBuffer
+{
+    Int operator[](const UInt& index) const;
+    Int operator[](unsigned index) const;
+
+    Int2 read2(const UInt& index) const;
+    Int3 read3(const UInt& index) const;
+    Int4 read4(const UInt& index) const;
+    Int2 read2(unsigned index) const;
+    Int3 read3(unsigned index) const;
+    Int4 read4(unsigned index) const;
+
+    // A literal anchored on this buffer's own graph, and an index for one.
+    Int literal(int value) const;
+    UInt index(unsigned value) const;
+
+    ShaderGraph* graph = nullptr;
+    int slot = -1;
+};
+
+// WGSL's array<f16>: a buffer of IEEE binary16 elements, two bytes each, read
+// and written as Half. Bound from 16-bit words - the CPU executor's
+// Bindings::set takes a span of std::uint16_t - and indexed in halves, the
+// record reads in records of two, three and four as the float buffers' are.
+//
+// Metal and GLSL declare it as what it is (`device half*`, a float16_t array
+// under GL_EXT_shader_16bit_storage). HLSL has no 16-bit storage below SM 6.2,
+// so there it is a buffer of uint words, element i the low or high half of
+// word i / 2: read through f16tof32, and written as two atomic operations on
+// the word - an InterlockedAnd that clears the element's half and an
+// InterlockedOr that sets it - so the thread writing the other half of the
+// same word is never undone. A binding's offset and size are therefore whole
+// words on D3D: an even number of halves.
+//
+// These sit beside InputBuffer's readHalf*/writeHalf*, which unpack halves
+// out of a float-typed buffer's words into Float and stay exactly as they were.
+struct HalfInputBuffer
+{
+    Half operator[](const UInt& index) const;
+    Half operator[](unsigned index) const;
+
+    Half2 read2(const UInt& index) const;
+    Half3 read3(const UInt& index) const;
+    Half4 read4(const UInt& index) const;
+    Half2 read2(unsigned index) const;
+    Half3 read3(unsigned index) const;
+    Half4 read4(unsigned index) const;
+
+    ShaderGraph* graph = nullptr;
+    int slot = -1;
+};
+
+struct HalfOutputBuffer
+{
+    // What the element holds: what this thread stored into it earlier in the
+    // kernel, or what the buffer was bound holding - on the terms OutputBuffer
+    // sets.
+    Half operator[](const UInt& index) const;
+    Half operator[](unsigned index) const;
+
+    Half2 read2(const UInt& index) const;
+    Half3 read3(const UInt& index) const;
+    Half4 read4(const UInt& index) const;
+    Half2 read2(unsigned index) const;
+    Half3 read3(unsigned index) const;
+    Half4 read4(unsigned index) const;
+
+    // An index anchored on this buffer's own graph.
+    UInt index(unsigned value) const;
 
     ShaderGraph* graph = nullptr;
     int slot = -1;
@@ -1057,8 +1082,10 @@ struct UIntOutputBuffer
 // floats and yields nonsense. Bind it to a UIntInputBuffer instead, or read it
 // back through load().
 //
-// The add itself is ShaderBuilder::atomicAdd rather than a method here, because
-// it is a statement: see StatementKind::AtomicAdd for why the two backends
+// The operations themselves - atomicAdd, atomicSub, atomicMax, atomicMin,
+// atomicAnd, atomicOr, atomicXor, atomicExchange and
+// atomicCompareExchangeWeak - are ShaderBuilder's rather than methods here,
+// because each is a statement: see StatementKind::Atomic for why the backends
 // leave no other option.
 struct AtomicBuffer
 {
@@ -1066,27 +1093,30 @@ struct AtomicBuffer
     // operations and nothing else - relaxed, like the add - so it answers "how
     // many are there" after a dispatch, not "what is the other threads' state"
     // during one.
-    UInt load(const UInt& index) const
-    {
-        auto result = UInt {};
-        result.graph = graph;
-        result.node = graph->addAtomicLoad(slot, index.node);
-        return result;
-    }
+    UInt load(const UInt& index) const;
 
     // A literal index, anchored on this buffer's own graph - the same courtesy
     // the intrinsics extend to a float literal, and worth more here, because a
     // single shared counter is spelled at element zero and would otherwise be
     // the one index a kernel could not write.
-    UInt load(unsigned index) const { return load(literal(index)); }
+    UInt load(unsigned index) const;
 
-    UInt literal(unsigned value) const
-    {
-        auto result = UInt {};
-        result.graph = graph;
-        result.node = graph->addUIntConstant(value);
-        return result;
-    }
+    UInt literal(unsigned value) const;
+
+    ShaderGraph* graph = nullptr;
+    int slot = -1;
+};
+
+// The signed sibling, WGSL's atomic<i32>: the same operations on elements that
+// are Int, so atomicMax and atomicMin compare as signed - -1 is below 0, where
+// in an AtomicBuffer it is the largest value there is. Bound from int32s, and
+// read back by a later kernel as such; the bits are the same two's complement
+// an AtomicBuffer would hold, so add, sub and the bitwise ones agree between
+// the two and only max and min tell them apart.
+struct IntAtomicBuffer
+{
+    Int load(const UInt& index) const;
+    Int load(unsigned index) const;
 
     ShaderGraph* graph = nullptr;
     int slot = -1;
@@ -1135,6 +1165,42 @@ template <>
 struct ValueTypeOf<Float4x4>
 {
     static constexpr ValueType value = ValueType::Float4x4;
+};
+
+template <>
+struct ValueTypeOf<Float2x3>
+{
+    static constexpr ValueType value = ValueType::Float2x3;
+};
+
+template <>
+struct ValueTypeOf<Float2x4>
+{
+    static constexpr ValueType value = ValueType::Float2x4;
+};
+
+template <>
+struct ValueTypeOf<Float3x2>
+{
+    static constexpr ValueType value = ValueType::Float3x2;
+};
+
+template <>
+struct ValueTypeOf<Float3x4>
+{
+    static constexpr ValueType value = ValueType::Float3x4;
+};
+
+template <>
+struct ValueTypeOf<Float4x2>
+{
+    static constexpr ValueType value = ValueType::Float4x2;
+};
+
+template <>
+struct ValueTypeOf<Float4x3>
+{
+    static constexpr ValueType value = ValueType::Float4x3;
 };
 
 template <>
@@ -1209,19 +1275,48 @@ struct ValueTypeOf<Bool4>
     static constexpr ValueType value = ValueType::Bool4;
 };
 
+#define EACP_HALF_VALUE_TYPE(Handle)                                                \
+    template <>                                                                     \
+    struct ValueTypeOf<Handle>                                                      \
+    {                                                                               \
+        static constexpr ValueType value = ValueType::Handle;                       \
+    };
+
+EACP_HALF_VALUE_TYPE(Half)
+EACP_HALF_VALUE_TYPE(Half2)
+EACP_HALF_VALUE_TYPE(Half3)
+EACP_HALF_VALUE_TYPE(Half4)
+EACP_HALF_VALUE_TYPE(Half2x2)
+EACP_HALF_VALUE_TYPE(Half3x3)
+EACP_HALF_VALUE_TYPE(Half4x4)
+EACP_HALF_VALUE_TYPE(Half2x3)
+EACP_HALF_VALUE_TYPE(Half2x4)
+EACP_HALF_VALUE_TYPE(Half3x2)
+EACP_HALF_VALUE_TYPE(Half3x4)
+EACP_HALF_VALUE_TYPE(Half4x2)
+EACP_HALF_VALUE_TYPE(Half4x3)
+
+#undef EACP_HALF_VALUE_TYPE
+
 namespace detail
 {
 // The plain handle type a possibly-derived handle maps back to: a
 // Uniform<Float3> member is a Float3 to every operator and intrinsic below.
 // Declared, never defined - overload resolution does the mapping.
 //
-// Float handles only, which is what makes ShaderValueLike below mean "in the
-// float vocabulary": sin() and mix() must not quietly accept an Int2. The
-// integer and boolean families answer the same question through handleOf().
+// Float and Half handles only, which is what makes ShaderValueLike below mean
+// "in the float vocabulary": sin() and mix() must not quietly accept an Int2.
+// The integer and boolean families answer the same question through
+// handleOf(). The two float families share the vocabulary but never an
+// operation: every operator and built-in takes operands of one base.
 Float baseOf(const Float&);
 Float2 baseOf(const Float2&);
 Float3 baseOf(const Float3&);
 Float4 baseOf(const Float4&);
+Half baseOf(const Half&);
+Half2 baseOf(const Half2&);
+Half3 baseOf(const Half3&);
+Half4 baseOf(const Half4&);
 
 // The same mapping over every family, for the places that genuinely take any of
 // them: a vector constructor's arguments, and the width its components add up
@@ -1244,6 +1339,10 @@ Bool handleOf(const Bool&);
 Bool2 handleOf(const Bool2&);
 Bool3 handleOf(const Bool3&);
 Bool4 handleOf(const Bool4&);
+Half handleOf(const Half&);
+Half2 handleOf(const Half2&);
+Half3 handleOf(const Half3&);
+Half4 handleOf(const Half4&);
 } // namespace detail
 
 // The handle type T stands in for, in whichever family it belongs to.
@@ -1315,10 +1414,30 @@ template <typename T, typename Base>
 concept ShaderShape = ShaderValueLike<T> && std::same_as<ShaderBase<T>, Base>;
 
 template <typename T>
-concept ShaderScalarLike = ShaderShape<T, Float>;
+concept ShaderScalarLike = ShaderShape<T, Float> || ShaderShape<T, Half>;
 
 template <typename T>
 concept ShaderVectorLike = ShaderValueLike<T> && !ShaderScalarLike<T>;
+
+// In the float vocabulary and of the f16 family, or of the f32 one. What WGSL
+// defines on f32 alone - the derivatives, quantizeToF16 - and eacp's own
+// helpers written in float take the second.
+template <typename T>
+concept HalfValueLike =
+    ShaderValueLike<T> && isHalf(ValueTypeOf<ShaderBase<T>>::value);
+
+template <typename T>
+concept FloatValueLike = ShaderValueLike<T> && !HalfValueLike<T>;
+
+// The scalar of T's family: what a dot product of two T yields and what
+// broadcasts across one.
+template <ShaderValueLike T>
+using ShaderScalar = std::conditional_t<HalfValueLike<T>, Half, Float>;
+
+// S is a scalar of T's family, broadcast across it: a Float beside a Float3, a
+// Half beside a Half3, never one beside the other.
+template <typename S, typename T>
+concept ScalarBeside = ShaderValueLike<T> && ShaderShape<S, ShaderScalar<T>>;
 
 // An operand of the same shape as another, written as a type constraint with
 // the reference type as its argument: template <typename L, SameShaderShape<L> R>
@@ -1350,13 +1469,17 @@ T binaryOp(const char* op, const ValueHandle& lhs, const ValueHandle& rhs)
     return result;
 }
 
+// A float literal written beside a value, as a constant of that value's float
+// family: an f32 literal beside a Float, an f16 one beside a Half.
+int literalNodeBeside(const ValueHandle& value, float literal);
+
 template <typename T>
 T scalarOp(char op, const ValueHandle& lhs, float rhs)
 {
     auto result = T {};
     result.graph = lhs.graph;
     result.node = lhs.graph->addBinary(
-        ValueTypeOf<T>::value, op, lhs.node, lhs.graph->addConstant(rhs));
+        ValueTypeOf<T>::value, op, lhs.node, literalNodeBeside(lhs, rhs));
     return result;
 }
 
@@ -1366,7 +1489,7 @@ T scalarOpLeft(char op, float lhs, const ValueHandle& rhs)
     auto result = T {};
     result.graph = rhs.graph;
     result.node = rhs.graph->addBinary(
-        ValueTypeOf<T>::value, op, rhs.graph->addConstant(lhs), rhs.node);
+        ValueTypeOf<T>::value, op, literalNodeBeside(rhs, lhs), rhs.node);
     return result;
 }
 
@@ -1380,27 +1503,15 @@ T unaryOp(char op, const ValueHandle& value)
 }
 
 // A float literal as a handle on the same graph as an existing value, for
-// intrinsics taking scalar-literal arguments.
-inline ValueHandle constantOn(const ValueHandle& value, float literal)
-{
-    return {value.graph, value.graph->addConstant(literal)};
-}
+// intrinsics taking scalar-literal arguments - in that value's float family.
+ValueHandle constantOn(const ValueHandle& value, float literal);
 
 // Its integer siblings, for uint and int index arithmetic.
-inline ValueHandle uintConstantOn(const ValueHandle& value, unsigned literal)
-{
-    return {value.graph, value.graph->addUIntConstant(literal)};
-}
+ValueHandle uintConstantOn(const ValueHandle& value, unsigned literal);
 
-inline ValueHandle intConstantOn(const ValueHandle& value, int literal)
-{
-    return {value.graph, value.graph->addIntConstant(literal)};
-}
+ValueHandle intConstantOn(const ValueHandle& value, int literal);
 
-inline ValueHandle boolConstantOn(const ValueHandle& value, bool literal)
-{
-    return {value.graph, value.graph->addBoolConstant(literal)};
-}
+ValueHandle boolConstantOn(const ValueHandle& value, bool literal);
 
 template <typename T>
 T construct(ShaderGraph& graph, ValueType type, std::initializer_list<int> nodes)
@@ -1481,7 +1592,7 @@ concept LiteralArgument = std::same_as<T, float>;
 template <typename T>
 concept IntrinsicArgument = ShaderValueLike<T> || LiteralArgument<T>;
 
-inline void anchorAt(const ValueHandle*&, float) {}
+void anchorAt(const ValueHandle*&, float);
 
 template <ShaderValueLike T>
 void anchorAt(const ValueHandle*& anchor, const T& value)
@@ -1490,10 +1601,7 @@ void anchorAt(const ValueHandle*& anchor, const T& value)
         anchor = &value;
 }
 
-inline int argumentNode(const ValueHandle& anchor, float literal)
-{
-    return anchor.graph->addConstant(literal);
-}
+int argumentNode(const ValueHandle& anchor, float literal);
 
 template <ShaderValueLike T>
 int argumentNode(const ValueHandle&, const T& value)
@@ -1528,15 +1636,12 @@ Result intrinsic(const char* name, const Args&... arguments)
 // broadcast across it, or a float literal. It is what GLSL takes wherever it
 // takes a genType, and what both languages under this take as well.
 template <typename T, typename Shape>
-concept ShapedBeside =
-    detail::LiteralArgument<T> || SameShaderShape<T, Shape> || ShaderScalarLike<T>;
+concept ShapedBeside = detail::LiteralArgument<T> || SameShaderShape<T, Shape>
+                       || ScalarBeside<T, Shape>;
 
 // The thread id as a float, e.g. a value computed from the element index. The
 // constructor-style cast spells identically in MSL and HLSL.
-inline Float toFloat(const UInt& value)
-{
-    return detail::call<Float>(value, ValueType::Float, "float");
-}
+Float toFloat(const UInt& value);
 
 // Componentwise builtins. Call nodes carry the MSL spelling; the emitter
 // translates the few HLSL spells differently (fract -> frac, mix -> lerp).
@@ -1628,7 +1733,7 @@ ShaderBase<T> tanh(const T& value)
 // what makes this a repair of the tails and not a different function. Reach for
 // it wherever the argument is not bounded by construction, and for a saturating
 // activation that is always.
-template <ShaderValueLike T>
+template <FloatValueLike T>
 ShaderBase<T> saturatingTanh(const T& value)
 {
     return detail::componentCall(value, "eacpSaturatingTanh");
@@ -1667,6 +1772,61 @@ ShaderBase<R> atan2(float y, const R& x)
     return detail::intrinsic<ShaderBase<R>>("atan2", y, x);
 }
 
+// The inverse hyperbolics. MSL and GLSL have all three; HLSL has none, so there
+// they are the logarithm forms WGSL defines their accuracy by, emitted as
+// helpers: asinh(x) = log(|x| + sqrt(x * x + 1)) with x's sign, acosh(x) =
+// log(x + sqrt(x * x - 1)), atanh(x) = 0.5 * log((1 + x) / (1 - x)). Metal's
+// asinh is taken of |x| and given x's sign back, since under the fast math
+// eacp compiles Metal with it cancels for a negative argument. acosh below 1
+// and atanh outside (-1, 1) are undefined, as in WGSL.
+template <ShaderValueLike T>
+ShaderBase<T> asinh(const T& value)
+{
+    return detail::componentCall(value, "asinh");
+}
+
+template <ShaderValueLike T>
+ShaderBase<T> acosh(const T& value)
+{
+    return detail::componentCall(value, "acosh");
+}
+
+template <ShaderValueLike T>
+ShaderBase<T> atanh(const T& value)
+{
+    return detail::componentCall(value, "atanh");
+}
+
+// Angles between the two units, recorded as the multiplication WGSL defines
+// them as rather than as a call - MSL has neither - so every backend computes
+// the same single rounding.
+inline constexpr auto degreesPerRadian =
+    static_cast<float>(180.0 / std::numbers::pi);
+inline constexpr auto radiansPerDegree =
+    static_cast<float>(std::numbers::pi / 180.0);
+
+template <ShaderValueLike T>
+ShaderBase<T> degrees(const T& angle)
+{
+    return angle * degreesPerRadian;
+}
+
+template <ShaderValueLike T>
+ShaderBase<T> radians(const T& angle)
+{
+    return angle * radiansPerDegree;
+}
+
+// The value rounded through binary16 and widened back, which is what storing
+// it as a half and reading it again would give - the rounding packHalf2
+// documents, so D3D may differ from Metal and the CPU by an ulp of a half, and
+// a magnitude past 65504 is undefined.
+template <FloatValueLike T>
+ShaderBase<T> quantizeToF16(const T& value)
+{
+    return detail::componentCall(value, "eacpQuantizeToF16");
+}
+
 template <ShaderValueLike T>
 ShaderBase<T> exp(const T& value)
 {
@@ -1696,7 +1856,7 @@ ShaderBase<T> log2(const T& value)
 // extra rounding on a value that has already lost the accuracy a logarithm of
 // a very small number needs. A mel front-end takes log10 of magnitudes down
 // around 1e-10, so that is not a hypothetical.
-template <ShaderValueLike T>
+template <FloatValueLike T>
 ShaderBase<T> log10(const T& value)
 {
     return detail::componentCall(value, "log10");
@@ -1718,13 +1878,13 @@ ShaderBase<T> log10(const T& value)
 // exact arithmetic and by everything in float32: erf saturates at 1 well before
 // erfc reaches zero, so the subtraction gives up every digit of the tail, which
 // is the half of erfc that anything asks for it by name.
-template <ShaderValueLike T>
+template <FloatValueLike T>
 ShaderBase<T> erf(const T& value)
 {
     return detail::componentCall(value, "eacpErf");
 }
 
-template <ShaderValueLike T>
+template <FloatValueLike T>
 ShaderBase<T> erfc(const T& value)
 {
     return detail::componentCall(value, "eacpErfc");
@@ -1763,19 +1923,19 @@ ShaderBase<T> round(const T& value)
 // procedural edge. Fragment-stage only, like sample(): the rasteriser supplies
 // them from the neighbouring pixels in the quad, so they must never feed the
 // position expression.
-template <ShaderValueLike T>
+template <FloatValueLike T>
 ShaderBase<T> dfdx(const T& value)
 {
     return detail::componentCall(value, "dfdx");
 }
 
-template <ShaderValueLike T>
+template <FloatValueLike T>
 ShaderBase<T> dfdy(const T& value)
 {
     return detail::componentCall(value, "dfdy");
 }
 
-template <ShaderValueLike T>
+template <FloatValueLike T>
 ShaderBase<T> fwidth(const T& value)
 {
     return detail::componentCall(value, "fwidth");
@@ -1838,9 +1998,10 @@ ShaderBase<E> step(const E& edge, float value)
 }
 
 template <ShaderVectorLike T>
-Float length(const T& value)
+ShaderScalar<T> length(const T& value)
 {
-    return detail::call<Float>(value, ValueType::Float, "length");
+    return detail::call<ShaderScalar<T>>(
+        value, ValueTypeOf<ShaderScalar<T>>::value, "length");
 }
 
 template <ShaderVectorLike T>
@@ -1850,9 +2011,10 @@ ShaderBase<T> normalize(const T& value)
 }
 
 template <ShaderVectorLike L, SameShaderShape<L> R>
-Float dot(const L& a, const R& b)
+ShaderScalar<L> dot(const L& a, const R& b)
 {
-    return detail::call2<Float>(a, b, ValueType::Float, "dot");
+    return detail::call2<ShaderScalar<L>>(
+        a, b, ValueTypeOf<ShaderScalar<L>>::value, "dot");
 }
 
 template <ShaderShape<Float3> L, SameShaderShape<L> R>
@@ -1861,10 +2023,17 @@ Float3 cross(const L& a, const R& b)
     return detail::call2<Float3>(a, b, ValueType::Float3, "cross");
 }
 
-template <ShaderVectorLike L, SameShaderShape<L> R>
-Float distance(const L& a, const R& b)
+template <ShaderShape<Half3> L, SameShaderShape<L> R>
+Half3 cross(const L& a, const R& b)
 {
-    return detail::call2<Float>(a, b, ValueType::Float, "distance");
+    return detail::call2<Half3>(a, b, ValueType::Half3, "cross");
+}
+
+template <ShaderVectorLike L, SameShaderShape<L> R>
+ShaderScalar<L> distance(const L& a, const R& b)
+{
+    return detail::call2<ShaderScalar<L>>(
+        a, b, ValueTypeOf<ShaderScalar<L>>::value, "distance");
 }
 
 // reflect(incident, normal): the incident direction mirrored in the surface,
@@ -1878,7 +2047,7 @@ ShaderBase<I> reflect(const I& incident, const N& normal)
 // refract(incident, normal, eta): the incident direction bent by the ratio of
 // refractive indices, or zero under total internal reflection. Both arguments
 // are taken as unit length.
-template <ShaderVectorLike I, SameShaderShape<I> N, ShaderScalarLike E>
+template <ShaderVectorLike I, SameShaderShape<I> N, ScalarBeside<I> E>
 ShaderBase<I> refract(const I& incident, const N& normal, const E& eta)
 {
     return detail::call3<ShaderBase<I>>(
@@ -1948,6 +2117,28 @@ template <ShaderValueLike T>
 ShaderBase<T> mix(float from, float to, const T& amount)
 {
     return detail::intrinsic<ShaderBase<T>>("mix", from, to, amount);
+}
+
+// fma(a, b, c): a * b + c. Metal and the CPU round once, as a fused
+// multiply-add; HLSL's mad and a Vulkan driver may round the product first,
+// which WGSL allows too. A scalar or literal beside a vector is widened in the
+// emitted MSL and GLSL, whose fma takes one type throughout.
+template <ShaderValueLike A, ShapedBeside<A> B, ShapedBeside<A> C>
+ShaderBase<A> fma(const A& a, const B& b, const C& c)
+{
+    return detail::intrinsic<ShaderBase<A>>("fma", a, b, c);
+}
+
+template <ShaderValueLike B, ShapedBeside<B> C>
+ShaderBase<B> fma(float a, const B& b, const C& c)
+{
+    return detail::intrinsic<ShaderBase<B>>("fma", a, b, c);
+}
+
+template <ShaderValueLike C>
+ShaderBase<C> fma(float a, float b, const C& c)
+{
+    return detail::intrinsic<ShaderBase<C>>("fma", a, b, c);
 }
 
 // smoothstep(edge0, edge1, x): the shape is x's, and either edge is a literal
@@ -2044,49 +2235,53 @@ ShaderBase<T> operator/(float lhs, const T& rhs)
 // or a coordinate offset by a time uniform. All four operators, on both sides,
 // the way the shading languages themselves broadcast: a scalar that happens to
 // live in a uniform behaves like the literal it stands in for.
-template <ShaderVectorLike T, ShaderScalarLike S>
+template <ShaderVectorLike T, ScalarBeside<T> S>
 ShaderBase<T> operator+(const T& vector, const S& scalar)
 {
     return detail::binaryOp<ShaderBase<T>>('+', vector, scalar);
 }
 
 template <ShaderScalarLike S, ShaderVectorLike T>
+    requires ScalarBeside<S, T>
 ShaderBase<T> operator+(const S& scalar, const T& vector)
 {
     return detail::binaryOp<ShaderBase<T>>('+', scalar, vector);
 }
 
-template <ShaderVectorLike T, ShaderScalarLike S>
+template <ShaderVectorLike T, ScalarBeside<T> S>
 ShaderBase<T> operator-(const T& vector, const S& scalar)
 {
     return detail::binaryOp<ShaderBase<T>>('-', vector, scalar);
 }
 
 template <ShaderScalarLike S, ShaderVectorLike T>
+    requires ScalarBeside<S, T>
 ShaderBase<T> operator-(const S& scalar, const T& vector)
 {
     return detail::binaryOp<ShaderBase<T>>('-', scalar, vector);
 }
 
-template <ShaderVectorLike T, ShaderScalarLike S>
+template <ShaderVectorLike T, ScalarBeside<T> S>
 ShaderBase<T> operator*(const T& vector, const S& scalar)
 {
     return detail::binaryOp<ShaderBase<T>>('*', vector, scalar);
 }
 
 template <ShaderScalarLike S, ShaderVectorLike T>
+    requires ScalarBeside<S, T>
 ShaderBase<T> operator*(const S& scalar, const T& vector)
 {
     return detail::binaryOp<ShaderBase<T>>('*', scalar, vector);
 }
 
-template <ShaderVectorLike T, ShaderScalarLike S>
+template <ShaderVectorLike T, ScalarBeside<T> S>
 ShaderBase<T> operator/(const T& vector, const S& scalar)
 {
     return detail::binaryOp<ShaderBase<T>>('/', vector, scalar);
 }
 
 template <ShaderScalarLike S, ShaderVectorLike T>
+    requires ScalarBeside<S, T>
 ShaderBase<T> operator/(const S& scalar, const T& vector)
 {
     return detail::binaryOp<ShaderBase<T>>('/', scalar, vector);
@@ -2107,7 +2302,7 @@ ShaderBase<L> mod(const L& x, const R& y)
     return x - y * floor(x / y);
 }
 
-template <ShaderVectorLike T, ShaderScalarLike S>
+template <ShaderVectorLike T, ScalarBeside<T> S>
 ShaderBase<T> mod(const T& x, const S& y)
 {
     return x - y * floor(x / y);
@@ -2121,13 +2316,7 @@ ShaderBase<T> mod(const T& x, float y)
 
 namespace detail
 {
-inline Bool compare(const char* op, const ValueHandle& lhs, const ValueHandle& rhs)
-{
-    auto result = Bool {};
-    result.graph = lhs.graph;
-    result.node = lhs.graph->addCompare(op, lhs.node, rhs.node);
-    return result;
-}
+Bool compare(const char* op, const ValueHandle& lhs, const ValueHandle& rhs);
 
 // The componentwise form: same node, same spelling, a mask of the operands'
 // width for a result.
@@ -2145,21 +2334,31 @@ Mask compareWide(const char* op, const ValueHandle& lhs, const ValueHandle& rhs)
 // Comparisons, on scalars and against scalar literals on either side. Two
 // values of the same shape or a value and a float, the way every other binary
 // operator here takes them.
+// The scalar comparisons' result, named through an operand so that a
+// non-shader operand fails substitution while the signature is still being
+// formed. An enum beside a built-in number (`status != SUCCESS` under a using
+// directive for this namespace) makes C++ weigh these templates, and clang 21
+// rejects a deduced operator over two built-in types before any constraint is
+// checked; a failure in the return type is the ordinary, silent kind.
+template <ShaderScalarLike T>
+using ScalarComparison = Bool;
+
 #define EACP_COMPARISON(name, spelling)                                             \
     template <ShaderScalarLike L, ShaderScalarLike R>                               \
-    Bool name(const L& lhs, const R& rhs)                                           \
+        requires SameShaderShape<R, L>                                              \
+    ScalarComparison<L> name(const L& lhs, const R& rhs)                            \
     {                                                                               \
         return detail::compare(spelling, lhs, rhs);                                 \
     }                                                                               \
                                                                                     \
     template <ShaderScalarLike L>                                                   \
-    Bool name(const L& lhs, float rhs)                                              \
+    ScalarComparison<L> name(const L& lhs, float rhs)                               \
     {                                                                               \
         return detail::compare(spelling, lhs, detail::constantOn(lhs, rhs));        \
     }                                                                               \
                                                                                     \
     template <ShaderScalarLike R>                                                   \
-    Bool name(float lhs, const R& rhs)                                              \
+    ScalarComparison<R> name(float lhs, const R& rhs)                               \
     {                                                                               \
         return detail::compare(spelling, detail::constantOn(rhs, lhs), rhs);        \
     }
@@ -2199,6 +2398,9 @@ EACP_COMPARISON(operator!=, "!=")
     EACP_VECTOR_COMPARISON_AT(name, spelling, Float2, Bool2)                        \
     EACP_VECTOR_COMPARISON_AT(name, spelling, Float3, Bool3)                        \
     EACP_VECTOR_COMPARISON_AT(name, spelling, Float4, Bool4)                        \
+    EACP_VECTOR_COMPARISON_AT(name, spelling, Half2, Bool2)                         \
+    EACP_VECTOR_COMPARISON_AT(name, spelling, Half3, Bool3)                         \
+    EACP_VECTOR_COMPARISON_AT(name, spelling, Half4, Bool4)                         \
     EACP_HANDLE_VECTOR_COMPARISON_AT(name, spelling, UInt2, Bool2)                  \
     EACP_HANDLE_VECTOR_COMPARISON_AT(name, spelling, UInt3, Bool3)                  \
     EACP_HANDLE_VECTOR_COMPARISON_AT(name, spelling, UInt4, Bool4)                  \
@@ -2222,33 +2424,18 @@ EACP_VECTOR_COMPARISON(operator!=, "!=")
 // language's own, so the shader itself still skips the right-hand side. That
 // only matters for what it costs, never for what it computes: a recorded node
 // has no side effects to skip.
-inline Bool operator&&(const Bool& lhs, const Bool& rhs)
-{
-    return detail::compare("&&", lhs, rhs);
-}
+Bool operator&&(const Bool& lhs, const Bool& rhs);
 
-inline Bool operator||(const Bool& lhs, const Bool& rhs)
-{
-    return detail::compare("||", lhs, rhs);
-}
+Bool operator||(const Bool& lhs, const Bool& rhs);
 
-inline Bool operator!(const Bool& value)
-{
-    return detail::unaryOp<Bool>('!', value);
-}
+Bool operator!(const Bool& value);
 
 // Two conditions compared rather than combined, which is what a shader asking
 // whether two tests agreed writes. GLSL has it, both languages under this have
 // it, and it is not the connectives: `a == b` is true when both are false.
-inline Bool operator==(const Bool& lhs, const Bool& rhs)
-{
-    return detail::compare("==", lhs, rhs);
-}
+Bool operator==(const Bool& lhs, const Bool& rhs);
 
-inline Bool operator!=(const Bool& lhs, const Bool& rhs)
-{
-    return detail::compare("!=", lhs, rhs);
-}
+Bool operator!=(const Bool& lhs, const Bool& rhs);
 
 // What collapses a mask into something a branch or a select can test: true when
 // every component is, and when any one is. Both languages spell them the same,
@@ -2304,25 +2491,20 @@ ShaderBase<T> select(const Bool& condition, const T& whenTrue, const U& whenFals
 }
 
 template <ShaderScalarLike T>
-Float select(const Bool& condition, const T& whenTrue, float whenFalse)
+ShaderBase<T> select(const Bool& condition, const T& whenTrue, float whenFalse)
 {
-    return detail::selectOp<Float>(
-        condition, whenTrue, detail::constantOn(condition, whenFalse));
+    return detail::selectOp<ShaderBase<T>>(
+        condition, whenTrue, detail::constantOn(whenTrue, whenFalse));
 }
 
 template <ShaderScalarLike T>
-Float select(const Bool& condition, float whenTrue, const T& whenFalse)
+ShaderBase<T> select(const Bool& condition, float whenTrue, const T& whenFalse)
 {
-    return detail::selectOp<Float>(
-        condition, detail::constantOn(condition, whenTrue), whenFalse);
+    return detail::selectOp<ShaderBase<T>>(
+        condition, detail::constantOn(whenFalse, whenTrue), whenFalse);
 }
 
-inline Float select(const Bool& condition, float whenTrue, float whenFalse)
-{
-    return detail::selectOp<Float>(condition,
-                                   detail::constantOn(condition, whenTrue),
-                                   detail::constantOn(condition, whenFalse));
-}
+Float select(const Bool& condition, float whenTrue, float whenFalse);
 
 // The same, over the families the float overload above does not reach: an index
 // or a mask picked without a branch. The condition is a scalar Bool in all of
@@ -2347,12 +2529,7 @@ UInt select(const Bool& condition, unsigned whenTrue, const T& whenFalse)
         condition, detail::uintConstantOn(condition, whenTrue), whenFalse);
 }
 
-inline UInt select(const Bool& condition, unsigned whenTrue, unsigned whenFalse)
-{
-    return detail::selectOp<UInt>(condition,
-                                  detail::uintConstantOn(condition, whenTrue),
-                                  detail::uintConstantOn(condition, whenFalse));
-}
+UInt select(const Bool& condition, unsigned whenTrue, unsigned whenFalse);
 
 template <SameShaderHandle<Int> T>
 Int select(const Bool& condition, const T& whenTrue, int whenFalse)
@@ -2368,12 +2545,7 @@ Int select(const Bool& condition, int whenTrue, const T& whenFalse)
         condition, detail::intConstantOn(condition, whenTrue), whenFalse);
 }
 
-inline Int select(const Bool& condition, int whenTrue, int whenFalse)
-{
-    return detail::selectOp<Int>(condition,
-                                 detail::intConstantOn(condition, whenTrue),
-                                 detail::intConstantOn(condition, whenFalse));
-}
+Int select(const Bool& condition, int whenTrue, int whenFalse);
 
 template <SameShaderHandle<Bool> T>
 Bool select(const Bool& condition, const T& whenTrue, bool whenFalse)
@@ -2389,12 +2561,7 @@ Bool select(const Bool& condition, bool whenTrue, const T& whenFalse)
         condition, detail::boolConstantOn(condition, whenTrue), whenFalse);
 }
 
-inline Bool select(const Bool& condition, bool whenTrue, bool whenFalse)
-{
-    return detail::selectOp<Bool>(condition,
-                                  detail::boolConstantOn(condition, whenTrue),
-                                  detail::boolConstantOn(condition, whenFalse));
-}
+Bool select(const Bool& condition, bool whenTrue, bool whenFalse);
 
 // A mutable shader local: the one handle in the EDSL that names a place rather
 // than a value. Reading it records a node at the point of the read, so what it
@@ -2451,6 +2618,13 @@ struct Var
         requires std::same_as<T, Float>
     {
         graph->assign(slot, graph->addConstant(value));
+        return *this;
+    }
+
+    Var& operator=(float value)
+        requires std::same_as<T, Half>
+    {
+        graph->assign(slot, graph->addHalfConstant(value));
         return *this;
     }
 
@@ -2514,43 +2688,27 @@ struct Var
 // there are no implicit conversions between the two; cross over with toFloat().
 // Subtraction wraps below zero like the languages it emits into, so guard a
 // backwards step with max(), or wrap deliberately with %.
-#define EACP_UINT_OPERATOR(name, spelling)                                          \
-    inline UInt name(const UInt& lhs, const UInt& rhs)                              \
-    {                                                                               \
-        return detail::binaryOp<UInt>(spelling, lhs, rhs);                          \
-    }                                                                               \
-                                                                                    \
-    inline UInt name(const UInt& lhs, unsigned rhs)                                 \
-    {                                                                               \
-        return detail::binaryOp<UInt>(                                              \
-            spelling, lhs, detail::uintConstantOn(lhs, rhs));                       \
-    }                                                                               \
-                                                                                    \
-    inline UInt name(unsigned lhs, const UInt& rhs)                                 \
-    {                                                                               \
-        return detail::binaryOp<UInt>(                                              \
-            spelling, detail::uintConstantOn(rhs, lhs), rhs);                       \
-    }
+#define EACP_UINT_OPERATOR(name)                                                    \
+    UInt name(const UInt& lhs, const UInt& rhs);                                    \
+    UInt name(const UInt& lhs, unsigned rhs);                                       \
+    UInt name(unsigned lhs, const UInt& rhs);
 
-EACP_UINT_OPERATOR(operator+, '+')
-EACP_UINT_OPERATOR(operator-, '-')
-EACP_UINT_OPERATOR(operator*, '*')
-EACP_UINT_OPERATOR(operator/, '/')
-EACP_UINT_OPERATOR(operator%, '%')
-EACP_UINT_OPERATOR(operator&, '&')
-EACP_UINT_OPERATOR(operator|, '|')
-EACP_UINT_OPERATOR(operator^, '^')
-EACP_UINT_OPERATOR(operator<<, "<<")
-EACP_UINT_OPERATOR(operator>>, ">>")
+EACP_UINT_OPERATOR(operator+)
+EACP_UINT_OPERATOR(operator-)
+EACP_UINT_OPERATOR(operator*)
+EACP_UINT_OPERATOR(operator/)
+EACP_UINT_OPERATOR(operator%)
+EACP_UINT_OPERATOR(operator&)
+EACP_UINT_OPERATOR(operator|)
+EACP_UINT_OPERATOR(operator^)
+EACP_UINT_OPERATOR(operator<<)
+EACP_UINT_OPERATOR(operator>>)
 
 #undef EACP_UINT_OPERATOR
 
 // The bitwise complement; there is no unary minus, an unsigned value having no
 // negation to take.
-inline UInt operator~(const UInt& value)
-{
-    return detail::unaryOp<UInt>('~', value);
-}
+UInt operator~(const UInt& value);
 
 // The same componentwise on the unsigned vectors, together with the operators
 // only an integer has - the bitwise set and the two shifts. Against another
@@ -2638,47 +2796,28 @@ ShaderHandle<L> max(const L& a, const R& b)
 // Division and the remainder truncate towards zero on a negative operand, as
 // they do in GLSL and in both languages this emits into. That is not what
 // floor-based tiling wants: mod() is the floored one, and is spelled for floats.
-#define EACP_INT_OPERATOR(name, spelling)                                           \
-    inline Int name(const Int& lhs, const Int& rhs)                                 \
-    {                                                                               \
-        return detail::binaryOp<Int>(spelling, lhs, rhs);                           \
-    }                                                                               \
-                                                                                    \
-    inline Int name(const Int& lhs, int rhs)                                        \
-    {                                                                               \
-        return detail::binaryOp<Int>(                                               \
-            spelling, lhs, detail::intConstantOn(lhs, rhs));                        \
-    }                                                                               \
-                                                                                    \
-    inline Int name(int lhs, const Int& rhs)                                        \
-    {                                                                               \
-        return detail::binaryOp<Int>(                                               \
-            spelling, detail::intConstantOn(rhs, lhs), rhs);                        \
-    }
+#define EACP_INT_OPERATOR(name)                                                     \
+    Int name(const Int& lhs, const Int& rhs);                                       \
+    Int name(const Int& lhs, int rhs);                                              \
+    Int name(int lhs, const Int& rhs);
 
-EACP_INT_OPERATOR(operator+, '+')
-EACP_INT_OPERATOR(operator-, '-')
-EACP_INT_OPERATOR(operator*, '*')
-EACP_INT_OPERATOR(operator/, '/')
-EACP_INT_OPERATOR(operator%, '%')
-EACP_INT_OPERATOR(operator&, '&')
-EACP_INT_OPERATOR(operator|, '|')
-EACP_INT_OPERATOR(operator^, '^')
-EACP_INT_OPERATOR(operator<<, "<<")
-EACP_INT_OPERATOR(operator>>, ">>")
+EACP_INT_OPERATOR(operator+)
+EACP_INT_OPERATOR(operator-)
+EACP_INT_OPERATOR(operator*)
+EACP_INT_OPERATOR(operator/)
+EACP_INT_OPERATOR(operator%)
+EACP_INT_OPERATOR(operator&)
+EACP_INT_OPERATOR(operator|)
+EACP_INT_OPERATOR(operator^)
+EACP_INT_OPERATOR(operator<<)
+EACP_INT_OPERATOR(operator>>)
 
 #undef EACP_INT_OPERATOR
 
-inline Int operator-(const Int& value)
-{
-    return detail::unaryOp<Int>('-', value);
-}
+Int operator-(const Int& value);
 
 // The bitwise complement, the one unary operator no float has.
-inline Int operator~(const Int& value)
-{
-    return detail::unaryOp<Int>('~', value);
-}
+Int operator~(const Int& value);
 
 // The same set componentwise, on the integer vectors: against another vector of
 // the same width, against a scalar Int or an integer literal broadcast across
@@ -2768,28 +2907,17 @@ ShaderHandle<T> abs(const T& value)
 
 // Integer comparisons, which the float ones cannot cover: those are constrained
 // on the float scalar shape, and an Int is deliberately not one.
-#define EACP_INT_COMPARISON(name, spelling)                                         \
-    inline Bool name(const Int& lhs, const Int& rhs)                                \
-    {                                                                               \
-        return detail::compare(spelling, lhs, rhs);                                 \
-    }                                                                               \
-                                                                                    \
-    inline Bool name(const Int& lhs, int rhs)                                       \
-    {                                                                               \
-        return detail::compare(spelling, lhs, detail::intConstantOn(lhs, rhs));     \
-    }                                                                               \
-                                                                                    \
-    inline Bool name(int lhs, const Int& rhs)                                       \
-    {                                                                               \
-        return detail::compare(spelling, detail::intConstantOn(rhs, lhs), rhs);     \
-    }
+#define EACP_INT_COMPARISON(name)                                                   \
+    Bool name(const Int& lhs, const Int& rhs);                                      \
+    Bool name(const Int& lhs, int rhs);                                             \
+    Bool name(int lhs, const Int& rhs);
 
-EACP_INT_COMPARISON(operator<, "<")
-EACP_INT_COMPARISON(operator<=, "<=")
-EACP_INT_COMPARISON(operator>, ">")
-EACP_INT_COMPARISON(operator>=, ">=")
-EACP_INT_COMPARISON(operator==, "==")
-EACP_INT_COMPARISON(operator!=, "!=")
+EACP_INT_COMPARISON(operator<)
+EACP_INT_COMPARISON(operator<=)
+EACP_INT_COMPARISON(operator>)
+EACP_INT_COMPARISON(operator>=)
+EACP_INT_COMPARISON(operator==)
+EACP_INT_COMPARISON(operator!=)
 
 #undef EACP_INT_COMPARISON
 
@@ -2798,68 +2926,148 @@ EACP_INT_COMPARISON(operator!=, "!=")
 // count it runs to. The literal overloads take unsigned and record a uint
 // constant node, so a bound is spelled i < 4u exactly as the index arithmetic
 // spells i + 1u.
-#define EACP_UINT_COMPARISON(name, spelling)                                        \
-    inline Bool name(const UInt& lhs, const UInt& rhs)                              \
-    {                                                                               \
-        return detail::compare(spelling, lhs, rhs);                                 \
-    }                                                                               \
-                                                                                    \
-    inline Bool name(const UInt& lhs, unsigned rhs)                                 \
-    {                                                                               \
-        return detail::compare(spelling, lhs, detail::uintConstantOn(lhs, rhs));    \
-    }                                                                               \
-                                                                                    \
-    inline Bool name(unsigned lhs, const UInt& rhs)                                 \
-    {                                                                               \
-        return detail::compare(spelling, detail::uintConstantOn(rhs, lhs), rhs);    \
-    }
+#define EACP_UINT_COMPARISON(name)                                                  \
+    Bool name(const UInt& lhs, const UInt& rhs);                                    \
+    Bool name(const UInt& lhs, unsigned rhs);                                       \
+    Bool name(unsigned lhs, const UInt& rhs);
 
-EACP_UINT_COMPARISON(operator<, "<")
-EACP_UINT_COMPARISON(operator<=, "<=")
-EACP_UINT_COMPARISON(operator>, ">")
-EACP_UINT_COMPARISON(operator>=, ">=")
-EACP_UINT_COMPARISON(operator==, "==")
-EACP_UINT_COMPARISON(operator!=, "!=")
+EACP_UINT_COMPARISON(operator<)
+EACP_UINT_COMPARISON(operator<=)
+EACP_UINT_COMPARISON(operator>)
+EACP_UINT_COMPARISON(operator>=)
+EACP_UINT_COMPARISON(operator==)
+EACP_UINT_COMPARISON(operator!=)
 
 #undef EACP_UINT_COMPARISON
 
 // int min/max/abs: the branchless way to hold an index inside an array, for the
 // shader that would rather clamp than mask.
-inline Int min(const Int& a, const Int& b)
-{
-    return detail::call2<Int>(a, b, ValueType::Int, "min");
-}
+Int min(const Int& a, const Int& b);
 
-inline Int min(const Int& a, int b)
-{
-    return detail::call2<Int>(a, detail::intConstantOn(a, b), ValueType::Int, "min");
-}
+Int min(const Int& a, int b);
 
 // The literal on the left as well, for the same reason the float intrinsics
 // take one in any position: a shader writes max(0, -i) as readily as max(i, 0).
-inline Int min(int a, const Int& b)
+Int min(int a, const Int& b);
+
+Int max(const Int& a, const Int& b);
+
+Int max(const Int& a, int b);
+
+Int max(int a, const Int& b);
+
+Int abs(const Int& value);
+
+// The bit functions, componentwise on Int, UInt and their vectors, with WGSL's
+// meaning in every corner the dialects leave undefined or spell differently.
+// Each is an eacp* helper in all three, so a type the dialect's own builtin
+// returns differently (GLSL's bitCount is always signed, HLSL's countbits
+// unsigned) and the cases it does not define are settled in one place.
+template <typename T>
+concept IntegerValueLike = UIntValueLike<T> || IntValueLike<T>;
+
+// A bit position or count: a UInt, or a literal recorded as one.
+template <typename T>
+concept BitFieldArgument = UIntScalarLike<T> || std::integral<T>;
+
+namespace detail
 {
-    return detail::call2<Int>(detail::intConstantOn(b, a), b, ValueType::Int, "min");
+template <typename T>
+ShaderHandle<T> bitCall(const T& value, const char* name)
+{
+    return call<ShaderHandle<T>>(value, ValueTypeOf<ShaderHandle<T>>::value, name);
 }
 
-inline Int max(const Int& a, const Int& b)
+template <std::integral T>
+ValueHandle bitFieldOperand(const ValueHandle& anchor, T literal)
 {
-    return detail::call2<Int>(a, b, ValueType::Int, "max");
+    return uintConstantOn(anchor, static_cast<unsigned>(literal));
 }
 
-inline Int max(const Int& a, int b)
+template <UIntScalarLike T>
+ValueHandle bitFieldOperand(const ValueHandle&, const T& value)
 {
-    return detail::call2<Int>(a, detail::intConstantOn(a, b), ValueType::Int, "max");
+    return value;
+}
+} // namespace detail
+
+template <IntegerValueLike T>
+ShaderHandle<T> countOneBits(const T& value)
+{
+    return detail::bitCall(value, "eacpCountOneBits");
 }
 
-inline Int max(int a, const Int& b)
+template <IntegerValueLike T>
+ShaderHandle<T> reverseBits(const T& value)
 {
-    return detail::call2<Int>(detail::intConstantOn(b, a), b, ValueType::Int, "max");
+    return detail::bitCall(value, "eacpReverseBits");
 }
 
-inline Int abs(const Int& value)
+// 32 for a zero, as WGSL has it.
+template <IntegerValueLike T>
+ShaderHandle<T> countLeadingZeros(const T& value)
 {
-    return detail::call<Int>(value, ValueType::Int, "abs");
+    return detail::bitCall(value, "eacpCountLeadingZeros");
+}
+
+template <IntegerValueLike T>
+ShaderHandle<T> countTrailingZeros(const T& value)
+{
+    return detail::bitCall(value, "eacpCountTrailingZeros");
+}
+
+// The index of the highest set bit, or all ones (-1) for zero. On an Int it is
+// the highest bit that differs from the sign bit, so -1 answers for -1 too.
+template <IntegerValueLike T>
+ShaderHandle<T> firstLeadingBit(const T& value)
+{
+    return detail::bitCall(value, "eacpFirstLeadingBit");
+}
+
+// The index of the lowest set bit, or all ones (-1) for zero.
+template <IntegerValueLike T>
+ShaderHandle<T> firstTrailingBit(const T& value)
+{
+    return detail::bitCall(value, "eacpFirstTrailingBit");
+}
+
+// `count` bits from `offset`, moved down to bit 0: zero-filled above on a UInt,
+// sign-extended from the field's top bit on an Int. The offset is clamped to 32
+// and the count to what is left above it, so no argument is undefined, and a
+// count of zero gives zero.
+template <IntegerValueLike T, BitFieldArgument O, BitFieldArgument C>
+ShaderHandle<T> extractBits(const T& value, const O& offset, const C& count)
+{
+    return detail::call3<ShaderHandle<T>>(value,
+                                          detail::bitFieldOperand(value, offset),
+                                          detail::bitFieldOperand(value, count),
+                                          ValueTypeOf<ShaderHandle<T>>::value,
+                                          "eacpExtractBits");
+}
+
+// `value` with `count` bits from `offset` replaced by the low bits of
+// `newBits`, clamped as extractBits is; a count of zero leaves it unchanged.
+template <IntegerValueLike T,
+          SameShaderHandle<T> N,
+          BitFieldArgument O,
+          BitFieldArgument C>
+ShaderHandle<T>
+    insertBits(const T& value, const N& newBits, const O& offset, const C& count)
+{
+    const ShaderHandle<T>& base = value;
+    const ShaderHandle<T>& bits = newBits;
+
+    auto args = Vector<int> {};
+    args.add(base.node);
+    args.add(bits.node);
+    args.add(detail::bitFieldOperand(base, offset).node);
+    args.add(detail::bitFieldOperand(base, count).node);
+
+    auto result = ShaderHandle<T> {};
+    result.graph = base.graph;
+    result.node = base.graph->addCall(
+        ValueTypeOf<ShaderHandle<T>>::value, "eacpInsertBits", args);
+    return result;
 }
 
 // Crossing between the integer and the float vocabularies, explicit in both
@@ -2877,24 +3085,15 @@ Result convertTo(const T& value)
 }
 } // namespace detail
 
-inline Float toFloat(const Int& value)
-{
-    return detail::convertTo<Float>(value);
-}
+Float toFloat(const Int& value);
 
 // And out of a condition, which is the other crossing GLSL spells with a
 // constructor: int(a > b) is 1 or 0, and both languages under this cast a bool
 // the same way. It is not a select - there is nothing to choose between - and
 // it is what a shader counting how many of its tests passed adds up.
-inline Int toInt(const Bool& value)
-{
-    return detail::convertTo<Int>(value);
-}
+Int toInt(const Bool& value);
 
-inline Float toFloat(const Bool& value)
-{
-    return detail::convertTo<Float>(value);
-}
+Float toFloat(const Bool& value);
 
 template <ShaderScalarLike T>
 Int toInt(const T& value)
@@ -2907,15 +3106,9 @@ Int toInt(const T& value)
 // of a padded convolution, a backwards step - and back out through toUInt for
 // the subscript once it is clamped. toUInt of a float scalar truncates
 // towards zero on the way, exactly as toInt does.
-inline Int toInt(const UInt& value)
-{
-    return detail::convertTo<Int>(value);
-}
+Int toInt(const UInt& value);
 
-inline UInt toUInt(const Int& value)
-{
-    return detail::convertTo<UInt>(value);
-}
+UInt toUInt(const Int& value);
 
 // A float's *bits*, not its value: the reinterpretation, where toUInt above is
 // the conversion. 1.0f arrives as 0x3f800000 rather than as 1.
@@ -2926,10 +3119,7 @@ inline UInt toUInt(const Int& value)
 // whose value is meaningless and whose bits are the payload. This is the way
 // back to them, and it is exact: neither backend rounds or canonicalizes a
 // bitcast, including of a pattern that would read as a denormal.
-inline UInt asUInt(const Float& value)
-{
-    return detail::intrinsic<UInt>("as_type<uint>", value);
-}
+UInt asUInt(const Float& value);
 
 // And the way back, which is what lets a kernel *write* something packed: a
 // store takes a Float, so two halves reach an output buffer as
@@ -2938,10 +3128,7 @@ inline UInt asUInt(const Float& value)
 // Recorded through detail::call rather than detail::intrinsic for the reason
 // unpackHalf2 gives: the argument is a UInt, which is deliberately outside the
 // float vocabulary intrinsic() takes.
-inline Float asFloat(const UInt& value)
-{
-    return detail::call<Float>(value, ValueType::Float, "as_type<float>");
-}
+Float asFloat(const UInt& value);
 
 // The two half-precision floats packed into one 32-bit word, widened: .x is
 // the low sixteen bits, .y the high.
@@ -2962,18 +3149,7 @@ inline Float asFloat(const UInt& value)
 // Recorded against the graph directly rather than through detail::intrinsic,
 // which takes float-vocabulary arguments only: UInt is deliberately outside it
 // (see baseOf), and an index type is exactly what a packed word arrives as.
-inline Float2 unpackHalf2(const UInt& bits)
-{
-    auto arguments = Vector<int> {};
-    arguments.add(bits.node);
-
-    auto result = Float2 {};
-    result.graph = bits.graph;
-    result.node = bits.graph->addCall(
-        ValueType::Float2, "eacpUnpackHalf2", std::move(arguments));
-
-    return result;
-}
+Float2 unpackHalf2(const UInt& bits);
 
 // The inverse: two floats narrowed to fp16 and packed into one word, .x in the
 // low sixteen bits. What a kernel producing fp16 output writes, and the other
@@ -2998,48 +3174,7 @@ inline Float2 unpackHalf2(const UInt& bits)
 //
 // A helper for the same reason unpackHalf2 is one: MSL converts to a half2 and
 // bitcasts the pair, HLSL narrows each component and shifts one into place.
-inline UInt packHalf2(const Float2& values)
-{
-    return detail::call<UInt>(values, ValueType::UInt, "eacpPackHalf2");
-}
-
-// One fp16 element of a buffer whose elements are halves rather than floats,
-// widened to a Float. The index counts halves, so a buffer of N weights is
-// walked 0..N-1 exactly as a float one is and nothing at the call site spells
-// the packing: the word is index / 2 and which half of it is index % 2.
-//
-// The choice between the two halves is made inside a helper taking the word
-// and that parity, rather than by unpacking both and selecting. Both are
-// correct; the helper is one call node instead of six, and it is the shape the
-// languages already have - MSL and HLSL each reach the wanted half with a
-// single shift, where a select computes both and throws one away.
-inline Float InputBuffer::readHalf(const UInt& index) const
-{
-    return detail::call2<Float>(
-        asUInt((*this)[index / 2u]), index % 2u, ValueType::Float, "eacpReadHalf");
-}
-
-// The literal form, folded here rather than emitted as `6u / 2u`.
-inline Float InputBuffer::readHalf(unsigned index) const
-{
-    return detail::call2<Float>(asUInt((*this)[index / 2u]),
-                                detail::bufferIndex(graph, index % 2u),
-                                ValueType::Float,
-                                "eacpReadHalf");
-}
-
-// Both halves of one word, which is what a kernel walking a weight matrix two
-// at a time wants. The index counts words here rather than halves - it is the
-// same index the matching writeHalf2 stores at.
-inline Float2 InputBuffer::readHalf2(const UInt& index) const
-{
-    return unpackHalf2(asUInt((*this)[index]));
-}
-
-inline Float2 InputBuffer::readHalf2(unsigned index) const
-{
-    return readHalf2(detail::bufferIndex(graph, index));
-}
+UInt packHalf2(const Float2& values);
 
 // The bfloat16 pair in one word, widened: .x the low sixteen bits, .y the high,
 // on exactly the layout unpackHalf2 promises for fp16.
@@ -3054,18 +3189,7 @@ inline Float2 InputBuffer::readHalf2(unsigned index) const
 // fp16 five, so 1e-6 and 1e30 are ordinary bf16 values that fp16 flushes to
 // zero and to infinity. A checkpoint routed through half is not less precise,
 // it is wrong.
-inline Float2 unpackBFloat16x2(const UInt& bits)
-{
-    auto arguments = Vector<int> {};
-    arguments.add(bits.node);
-
-    auto result = Float2 {};
-    result.graph = bits.graph;
-    result.node = bits.graph->addCall(
-        ValueType::Float2, "eacpUnpackBFloat16x2", std::move(arguments));
-
-    return result;
-}
+Float2 unpackBFloat16x2(const UInt& bits);
 
 // The inverse: two floats narrowed to bf16 and packed into one word, .x in the
 // low sixteen bits.
@@ -3077,48 +3201,7 @@ inline Float2 unpackBFloat16x2(const UInt& bits)
 // disagreements can reach it. A NaN is quieted rather than rounded, since
 // carrying one into the exponent would land it on an infinity, which is a
 // different answer rather than a coarser one.
-inline UInt packBFloat16x2(const Float2& values)
-{
-    return detail::call<UInt>(values, ValueType::UInt, "eacpPackBFloat16x2");
-}
-
-// One bf16 element of a buffer whose elements are bfloat16s rather than floats,
-// widened to a Float. The index counts bfloat16s, so a buffer of N weights is
-// walked 0..N-1 and the call site never spells the packing: the word is
-// index / 2 and which half of it is index % 2.
-//
-// The parity goes into the helper rather than selecting between both halves,
-// for the reason readHalf gives: shifting the wanted half up is one instruction
-// in every language.
-inline Float InputBuffer::readBFloat16(const UInt& index) const
-{
-    return detail::call2<Float>(asUInt((*this)[index / 2u]),
-                                index % 2u,
-                                ValueType::Float,
-                                "eacpReadBFloat16");
-}
-
-// The literal form, folded here rather than emitted as `6u / 2u`.
-inline Float InputBuffer::readBFloat16(unsigned index) const
-{
-    return detail::call2<Float>(asUInt((*this)[index / 2u]),
-                                detail::bufferIndex(graph, index % 2u),
-                                ValueType::Float,
-                                "eacpReadBFloat16");
-}
-
-// Both bfloat16s of one word, which is what a kernel walking a weight matrix
-// two at a time wants. The index counts words here rather than elements - it is
-// the same index the matching writeBFloat16x2 stores at.
-inline Float2 InputBuffer::readBFloat16x2(const UInt& index) const
-{
-    return unpackBFloat16x2(asUInt((*this)[index]));
-}
-
-inline Float2 InputBuffer::readBFloat16x2(unsigned index) const
-{
-    return readBFloat16x2(detail::bufferIndex(graph, index));
-}
+UInt packBFloat16x2(const Float2& values);
 
 // The four bytes of one word, widened: .x the low eight bits through .w the
 // high, which is little-endian order and so the order a memcpy of a row of
@@ -3133,15 +3216,9 @@ inline Float2 InputBuffer::readBFloat16x2(unsigned index) const
 // arithmetically back leans on each language's own rule for what the sign bit
 // does under a shift - three rules, spelled three ways, for a widening that has
 // to be bit-identical.
-inline Float4 unpackInt8x4(const UInt& bits)
-{
-    return detail::call<Float4>(bits, ValueType::Float4, "eacpUnpackInt8x4");
-}
+Float4 unpackInt8x4(const UInt& bits);
 
-inline Float4 unpackUInt8x4(const UInt& bits)
-{
-    return detail::call<Float4>(bits, ValueType::Float4, "eacpUnpackUInt8x4");
-}
+Float4 unpackUInt8x4(const UInt& bits);
 
 // The inverse: four integers packed into one word, .x in the low eight bits.
 //
@@ -3154,15 +3231,32 @@ inline Float4 unpackUInt8x4(const UInt& bits)
 // Only the low eight bits of each component are stored, so a value outside
 // [-128, 127] wraps rather than saturating. Quantization clamps before it gets
 // here; nothing is spent re-clamping in the shader.
-inline UInt packInt8x4(const Int4& values)
-{
-    return detail::call<UInt>(values, ValueType::UInt, "eacpPackInt8x4");
-}
+UInt packInt8x4(const Int4& values);
 
-inline UInt packUInt8x4(const UInt4& values)
-{
-    return detail::call<UInt>(values, ValueType::UInt, "eacpPackUInt8x4");
-}
+UInt packUInt8x4(const UInt4& values);
+
+// The normalized packs, .x in the low bits, as WGSL's pack4x8unorm,
+// pack4x8snorm, pack2x16unorm and pack2x16snorm define them: each component is
+// clamped to [0, 1] or [-1, 1], scaled to 255, 127, 65535 or 32767 and taken as
+// floor(0.5 + scaled), so a tie rounds up on every backend - the dialects' own
+// packs round it their own way, which is why these are helpers.
+UInt packUnorm8x4(const Float4& values);
+
+UInt packSnorm8x4(const Float4& values);
+
+UInt packUnorm16x2(const Float2& values);
+
+UInt packSnorm16x2(const Float2& values);
+
+// And back: each field divided by the same scale, a signed one clamped to -1 so
+// the two codes for -1 (-128 and -127) read alike.
+Float4 unpackUnorm8x4(const UInt& bits);
+
+Float4 unpackSnorm8x4(const UInt& bits);
+
+Float2 unpackUnorm16x2(const UInt& bits);
+
+Float2 unpackSnorm16x2(const UInt& bits);
 
 // The eight nibbles of one word, widened, as the two halves Float4Pair
 // describes. Two float4s rather than one returned aggregate because no dialect
@@ -3173,198 +3267,9 @@ inline UInt packUInt8x4(const UInt4& values)
 // same helper over a shift node rather than a second helper - one definition
 // covers both halves, and the shift is a pure binary the graph shares with any
 // other use of it.
-inline Float4Pair unpackInt4x8(const UInt& bits)
-{
-    return {
-        detail::call<Float4>(bits, ValueType::Float4, "eacpUnpackInt4x4"),
-        detail::call<Float4>(bits >> 16u, ValueType::Float4, "eacpUnpackInt4x4")};
-}
+Float4Pair unpackInt4x8(const UInt& bits);
 
-inline Float4Pair unpackUInt4x8(const UInt& bits)
-{
-    return {
-        detail::call<Float4>(bits, ValueType::Float4, "eacpUnpackUInt4x4"),
-        detail::call<Float4>(bits >> 16u, ValueType::Float4, "eacpUnpackUInt4x4")};
-}
-
-// One byte of a buffer whose elements are int8 rather than float, widened. The
-// index counts bytes, so the call site never spells the packing: the word is
-// index / 4 and which byte of it is index % 4.
-//
-// The byte position goes into the helper rather than selecting between four
-// unpacked values, for the reason readHalf gives - shifting the wanted byte
-// down is one instruction in every language, where a select computes four and
-// throws three away.
-inline Float InputBuffer::readInt8(const UInt& index) const
-{
-    return detail::call2<Float>(
-        asUInt((*this)[index / 4u]), index % 4u, ValueType::Float, "eacpReadInt8");
-}
-
-// The literal form, folded here rather than emitted as `6u / 4u`.
-inline Float InputBuffer::readInt8(unsigned index) const
-{
-    return detail::call2<Float>(asUInt((*this)[index / 4u]),
-                                detail::bufferIndex(graph, index % 4u),
-                                ValueType::Float,
-                                "eacpReadInt8");
-}
-
-inline Float InputBuffer::readUInt8(const UInt& index) const
-{
-    return detail::call2<Float>(
-        asUInt((*this)[index / 4u]), index % 4u, ValueType::Float, "eacpReadUInt8");
-}
-
-inline Float InputBuffer::readUInt8(unsigned index) const
-{
-    return detail::call2<Float>(asUInt((*this)[index / 4u]),
-                                detail::bufferIndex(graph, index % 4u),
-                                ValueType::Float,
-                                "eacpReadUInt8");
-}
-
-// All four bytes of one word, which is what a kernel walking a quantized row
-// wants. The index counts words here rather than bytes - it is the same index
-// the matching writeInt8x4 stores at.
-inline Float4 InputBuffer::readInt8x4(const UInt& index) const
-{
-    return unpackInt8x4(asUInt((*this)[index]));
-}
-
-inline Float4 InputBuffer::readInt8x4(unsigned index) const
-{
-    return readInt8x4(detail::bufferIndex(graph, index));
-}
-
-inline Float4 InputBuffer::readUInt8x4(const UInt& index) const
-{
-    return unpackUInt8x4(asUInt((*this)[index]));
-}
-
-inline Float4 InputBuffer::readUInt8x4(unsigned index) const
-{
-    return readUInt8x4(detail::bufferIndex(graph, index));
-}
-
-// Eight nibbles out of one word, on the terms readInt8x4 sets: the index counts
-// words, and the whole word is fetched once.
-inline Float4Pair InputBuffer::readInt4x8(const UInt& index) const
-{
-    return unpackInt4x8(asUInt((*this)[index]));
-}
-
-inline Float4Pair InputBuffer::readInt4x8(unsigned index) const
-{
-    return readInt4x8(detail::bufferIndex(graph, index));
-}
-
-inline Float4Pair InputBuffer::readUInt4x8(const UInt& index) const
-{
-    return unpackUInt4x8(asUInt((*this)[index]));
-}
-
-inline Float4Pair InputBuffer::readUInt4x8(unsigned index) const
-{
-    return readUInt4x8(detail::bufferIndex(graph, index));
-}
-
-// The wide byte reads. Each takes its words through one record read - read2 for
-// eight bytes, read4 for sixteen - rather than through that many subscripts, so
-// the whole record is one vector load wherever the backend has one and the four
-// unpackings are register arithmetic over the value it brought back. It is the
-// same shape readBFloat16x4 has, and deliberately: half the bytes for the same
-// number of loads is the point of storing weights as bytes at all.
-//
-// The load is emitted once because the record read is one node with four uses,
-// and the emitter names any node it evaluates more than once. Nothing here
-// depends on a compiler noticing two subscripts are the same address, which the
-// graph does not look for.
-inline Float4Pair InputBuffer::readInt8x8(const UInt& index) const
-{
-    auto words = read2(index);
-
-    return {unpackInt8x4(asUInt(words.x())), unpackInt8x4(asUInt(words.y()))};
-}
-
-inline Float4Pair InputBuffer::readInt8x8(unsigned index) const
-{
-    return readInt8x8(detail::bufferIndex(graph, index));
-}
-
-inline Float4Pair InputBuffer::readUInt8x8(const UInt& index) const
-{
-    auto words = read2(index);
-
-    return {unpackUInt8x4(asUInt(words.x())), unpackUInt8x4(asUInt(words.y()))};
-}
-
-inline Float4Pair InputBuffer::readUInt8x8(unsigned index) const
-{
-    return readUInt8x8(detail::bufferIndex(graph, index));
-}
-
-inline Float4Quad InputBuffer::readInt8x16(const UInt& index) const
-{
-    auto words = read4(index);
-
-    return {unpackInt8x4(asUInt(words.x())),
-            unpackInt8x4(asUInt(words.y())),
-            unpackInt8x4(asUInt(words.z())),
-            unpackInt8x4(asUInt(words.w()))};
-}
-
-inline Float4Quad InputBuffer::readInt8x16(unsigned index) const
-{
-    return readInt8x16(detail::bufferIndex(graph, index));
-}
-
-inline Float4Quad InputBuffer::readUInt8x16(const UInt& index) const
-{
-    auto words = read4(index);
-
-    return {unpackUInt8x4(asUInt(words.x())),
-            unpackUInt8x4(asUInt(words.y())),
-            unpackUInt8x4(asUInt(words.z())),
-            unpackUInt8x4(asUInt(words.w()))};
-}
-
-inline Float4Quad InputBuffer::readUInt8x16(unsigned index) const
-{
-    return readUInt8x16(detail::bufferIndex(graph, index));
-}
-
-// Sixteen nibbles are the eight bytes readInt8x8 already fetches in one load,
-// unpacked four ways instead of two - so the wide nibble read is the wide byte
-// read's machinery with unpackInt4x8 in place of unpackInt8x4, and costs a
-// helper of its own nothing.
-inline Float4Quad InputBuffer::readInt4x16(const UInt& index) const
-{
-    auto words = read2(index);
-    auto first = unpackInt4x8(asUInt(words.x()));
-    auto second = unpackInt4x8(asUInt(words.y()));
-
-    return {first.low, first.high, second.low, second.high};
-}
-
-inline Float4Quad InputBuffer::readInt4x16(unsigned index) const
-{
-    return readInt4x16(detail::bufferIndex(graph, index));
-}
-
-inline Float4Quad InputBuffer::readUInt4x16(const UInt& index) const
-{
-    auto words = read2(index);
-    auto first = unpackUInt4x8(asUInt(words.x()));
-    auto second = unpackUInt4x8(asUInt(words.y()));
-
-    return {first.low, first.high, second.low, second.high};
-}
-
-inline Float4Quad InputBuffer::readUInt4x16(unsigned index) const
-{
-    return readUInt4x16(detail::bufferIndex(graph, index));
-}
+Float4Pair unpackUInt4x8(const UInt& bits);
 
 template <ShaderScalarLike T>
 UInt toUInt(const T& value)
@@ -3460,6 +3365,72 @@ EACP_UINT_VECTOR_CONVERSIONS(4)
 
 #undef EACP_UINT_VECTOR_CONVERSIONS
 
+// Into and out of f16, explicit as WGSL's f16(x) and f32(x) are. Into it
+// rounds to the nearest half (a magnitude past 65504 becomes an infinity);
+// out of it is exact to a Float and truncates towards zero to an integer, as
+// toInt does from a Float. toInt and toUInt of a Half scalar are the Float
+// ones above, which take either family.
+Half toHalf(const UInt& value);
+
+Half toHalf(const Int& value);
+
+Half toHalf(const Bool& value);
+
+template <ShaderShape<Float> T>
+Half toHalf(const T& value)
+{
+    return detail::convertTo<Half>(value);
+}
+
+template <ShaderShape<Half> T>
+Float toFloat(const T& value)
+{
+    return detail::convertTo<Float>(value);
+}
+
+#define EACP_HALF_VECTOR_CONVERSIONS(Width)                                         \
+    template <ShaderShape<Float##Width> T>                                          \
+    Half##Width toHalf(const T& value)                                              \
+    {                                                                               \
+        return detail::convertTo<Half##Width>(value);                               \
+    }                                                                               \
+                                                                                    \
+    template <SameShaderHandle<Int##Width> T>                                       \
+    Half##Width toHalf(const T& value)                                              \
+    {                                                                               \
+        return detail::convertTo<Half##Width>(value);                               \
+    }                                                                               \
+                                                                                    \
+    template <SameShaderHandle<UInt##Width> T>                                      \
+    Half##Width toHalf(const T& value)                                              \
+    {                                                                               \
+        return detail::convertTo<Half##Width>(value);                               \
+    }                                                                               \
+                                                                                    \
+    template <ShaderShape<Half##Width> T>                                           \
+    Float##Width toFloat(const T& value)                                            \
+    {                                                                               \
+        return detail::convertTo<Float##Width>(value);                              \
+    }                                                                               \
+                                                                                    \
+    template <ShaderShape<Half##Width> T>                                           \
+    Int##Width toInt(const T& value)                                                \
+    {                                                                               \
+        return detail::convertTo<Int##Width>(value);                                \
+    }                                                                               \
+                                                                                    \
+    template <ShaderShape<Half##Width> T>                                           \
+    UInt##Width toUInt(const T& value)                                              \
+    {                                                                               \
+        return detail::convertTo<UInt##Width>(value);                               \
+    }
+
+EACP_HALF_VECTOR_CONVERSIONS(2)
+EACP_HALF_VECTOR_CONVERSIONS(3)
+EACP_HALF_VECTOR_CONVERSIONS(4)
+
+#undef EACP_HALF_VECTOR_CONVERSIONS
+
 // A constant array the shader subscripts: a palette, a set of offsets, any small
 // lookup table a shader would otherwise spell out as a chain of selects. Like
 // Texture2D it is slot-identified rather than an expression node - it is a
@@ -3499,6 +3470,133 @@ struct ConstantArray
     int slot = -1;
 };
 
+namespace detail
+{
+// The handle a private array of T's holds: the plain handle a derived one (a
+// Uniform<Float3>, a Uniform<Float4x4>) stands in for.
+template <typename T>
+struct StoredHandleOf
+{
+    using type = ShaderHandle<T>;
+};
+
+template <ShaderMatrixLike T>
+struct StoredHandleOf<T>
+{
+    using type = MatrixBase<T>;
+};
+
+template <typename T>
+using StoredHandle = typename StoredHandleOf<T>::type;
+} // namespace detail
+
+// What indexes a private array: an Int or a UInt handle, or a literal.
+template <typename T>
+concept PrivateArrayIndex = std::same_as<T, int> || std::same_as<T, unsigned>
+                            || SameShaderHandle<T, Int> || SameShaderHandle<T, UInt>;
+
+// WGSL's var a: array<T, N>: a mutable array private to one invocation, created
+// inside a shader or kernel body with privateArray(). Every element starts at
+// zero unless initial values were given; a subscript reads the element as the
+// statements before it left it, and set() writes one, as a statement in the
+// block open at the time - in the stage that declared it, like a Var.
+//
+// Any index is safe: an Int or a UInt is clamped into [0, Size) - min(max(i,
+// 0), Size - 1) - on every backend and on the CPU executor alike, so one past
+// either end reads and writes the end element rather than nothing or memory
+// beyond. A literal index is checked here instead.
+//
+// T is any scalar, vector or matrix. Non-copyable, as a Var is.
+template <typename T, int Size>
+struct PrivateArray
+{
+    static_assert(Size > 0, "eacp: a private array has at least one element");
+
+    PrivateArray(ShaderGraph& graphToUse, int slotToUse)
+        : graph(&graphToUse)
+        , slot(slotToUse)
+    {
+    }
+
+    PrivateArray(const PrivateArray&) = delete;
+    PrivateArray(PrivateArray&&) = delete;
+
+    template <PrivateArrayIndex Index>
+    T operator[](const Index& index) const
+    {
+        auto result = T {};
+        result.graph = graph;
+        result.node = graph->addVarElementRead(slot, indexNode(index));
+        return result;
+    }
+
+    template <PrivateArrayIndex Index>
+    void set(const Index& index, const T& value) const
+    {
+        graph->assignElement(slot, indexNode(index), value.node);
+    }
+
+    template <PrivateArrayIndex Index>
+    void set(const Index& index, float value) const
+        requires std::same_as<T, Float>
+    {
+        graph->assignElement(slot, indexNode(index), graph->addConstant(value));
+    }
+
+    template <PrivateArrayIndex Index>
+    void set(const Index& index, float value) const
+        requires std::same_as<T, Half>
+    {
+        graph->assignElement(slot, indexNode(index), graph->addHalfConstant(value));
+    }
+
+    template <PrivateArrayIndex Index>
+    void set(const Index& index, int value) const
+        requires std::same_as<T, Int>
+    {
+        graph->assignElement(slot, indexNode(index), graph->addIntConstant(value));
+    }
+
+    template <PrivateArrayIndex Index>
+    void set(const Index& index, unsigned value) const
+        requires std::same_as<T, UInt>
+    {
+        graph->assignElement(slot, indexNode(index), graph->addUIntConstant(value));
+    }
+
+    template <PrivateArrayIndex Index>
+    void set(const Index& index, bool value) const
+        requires std::same_as<T, Bool>
+    {
+        graph->assignElement(slot, indexNode(index), graph->addBoolConstant(value));
+    }
+
+    static constexpr int size() { return Size; }
+
+    ShaderGraph* graph = nullptr;
+    int slot = -1;
+
+private:
+    int indexNode(int index) const
+    {
+        assert(index >= 0 && index < Size
+               && "eacp: private-array index out of range");
+        return graph->addIntConstant(index);
+    }
+
+    int indexNode(unsigned index) const
+    {
+        assert(index < (unsigned) Size && "eacp: private-array index out of range");
+        return graph->addIntConstant((int) index);
+    }
+
+    template <ShaderHandleLike Index>
+    int indexNode(const Index& index) const
+    {
+        return index.node;
+    }
+};
+
 // A threadgroup-shared array, created inside a kernel body: the tile a
 // reduction or a blocked matmul stages in on-chip memory so a group of
 // threads reads it instead of re-reading global memory. It is never
@@ -3511,6 +3609,10 @@ struct ConstantArray
 template <typename T>
 struct Shared
 {
+    static_assert(!isHalf(ValueTypeOf<T>::value),
+                  "eacp: threadgroup memory holds no f16 yet. Keep the tile in "
+                  "Float and convert with toHalf() where it is read.");
+
     T operator[](const UInt& index) const
     {
         auto result = T {};
@@ -3532,6 +3634,133 @@ struct Shared
     ShaderGraph* graph = nullptr;
     int slot = -1;
 };
+
+// A threadgroup-shared array of atomic UInt or Int elements, created inside a
+// kernel body with sharedAtomic<T>(count): the per-group counters a histogram
+// bins into before one thread adds the group's totals to a buffer. It takes the
+// operations an AtomicBuffer does, on the same terms, and is read through
+// load() and set through write() rather than subscripted, since Metal reaches
+// its atomic types only through atomic loads and stores.
+//
+// Like a Shared<T> it starts uninitialised on every GPU backend - WGSL zeroes
+// workgroup memory, Metal, D3D and Vulkan do not - so a kernel writes the
+// elements it will count into and barriers before the first atomic.
+template <typename T>
+struct SharedAtomic
+{
+    static_assert(std::same_as<T, UInt> || std::same_as<T, Int>,
+                  "eacp: a shared atomic holds UInt or Int");
+
+    T load(const UInt& index) const
+    {
+        auto result = T {};
+        result.graph = graph;
+        result.node = graph->addSharedRead(slot, index.node);
+        return result;
+    }
+
+    T load(unsigned index) const
+    {
+        auto result = T {};
+        result.graph = graph;
+        result.node = graph->addSharedRead(slot, graph->addUIntConstant(index));
+        return result;
+    }
+
+    ShaderGraph* graph = nullptr;
+    int slot = -1;
+};
+
+// What atomicCompareExchangeWeak hands back - WGSL's
+// __atomic_compare_exchange_result - as a struct of handles, the way
+// ThreadPosition and Float4Pair return more than one value: the element's
+// value before the operation, and whether the value given was stored.
+//
+// Weak, as WGSL's is: exchanged may be false although oldValue equals the
+// comparand, so a loop retries until it is true. Metal's is weak; HLSL's and
+// GLSL's are strong, which a weak one is allowed to be.
+template <typename T>
+struct CompareExchangeResult
+{
+    T oldValue;
+    Bool exchanged;
+};
+
+namespace detail
+{
+UInt atomicValueOf(const AtomicBuffer&);
+Int atomicValueOf(const IntAtomicBuffer&);
+
+template <typename T>
+T atomicValueOf(const SharedAtomic<T>&);
+
+constexpr MemorySpace atomicMemoryOf(const AtomicBuffer&)
+{
+    return MemorySpace::Buffer;
+}
+
+constexpr MemorySpace atomicMemoryOf(const IntAtomicBuffer&)
+{
+    return MemorySpace::Buffer;
+}
+
+template <typename T>
+constexpr MemorySpace atomicMemoryOf(const SharedAtomic<T>&)
+{
+    return MemorySpace::Shared;
+}
+} // namespace detail
+
+// Something an atomic operation acts on - an AtomicBuffer, an
+// IntAtomicBuffer, a SharedAtomic, or a Uniform<> of a buffer - and the value
+// type its elements are read and operated on as.
+template <typename T>
+concept AtomicStorage = requires(const T& target) { detail::atomicValueOf(target); };
+
+template <AtomicStorage T>
+using AtomicValue = decltype(detail::atomicValueOf(std::declval<const T&>()));
+
+// One operand of an atomic operation: a handle (or anything that reads as one,
+// a Var or a Uniform<> included), or a literal of the element's own C++ type,
+// anchored on the target's graph when the operation is recorded. A single
+// counter is spelled at element zero and counted in ones, so a call made of
+// literals only is the commonest there is.
+template <typename T>
+class AtomicOperand
+{
+public:
+    using Literal = std::conditional_t<std::same_as<T, Int>, int, unsigned>;
+
+    template <typename V>
+        requires std::convertible_to<const V&, T>
+    AtomicOperand(const V& value)
+        : node(static_cast<T>(value).node)
+    {
+    }
+
+    AtomicOperand(Literal value)
+        : literal(value)
+    {
+    }
+
+    int nodeOn(ShaderGraph& graph) const
+    {
+        if (node >= 0)
+            return node;
+
+        if constexpr (std::same_as<T, Int>)
+            return graph.addIntConstant(literal);
+        else
+            return graph.addUIntConstant(literal);
+    }
+
+private:
+    int node = -1;
+    Literal literal {};
+};
+
+// Which element: a UInt, or an unsigned literal.
+using AtomicIndex = AtomicOperand<UInt>;
 
 // An 8x8 patch of a float matrix, held between the registers of a whole SIMD
 // group rather than by one thread. It is the one handle here that stands for
@@ -3555,27 +3784,13 @@ struct SimdMatrix
 };
 
 // uint min/max, the branchless way to clamp an index to a valid range.
-inline UInt min(const UInt& a, const UInt& b)
-{
-    return detail::call2<UInt>(a, b, ValueType::UInt, "min");
-}
+UInt min(const UInt& a, const UInt& b);
 
-inline UInt min(const UInt& a, unsigned b)
-{
-    return detail::call2<UInt>(
-        a, detail::uintConstantOn(a, b), ValueType::UInt, "min");
-}
+UInt min(const UInt& a, unsigned b);
 
-inline UInt max(const UInt& a, const UInt& b)
-{
-    return detail::call2<UInt>(a, b, ValueType::UInt, "max");
-}
+UInt max(const UInt& a, const UInt& b);
 
-inline UInt max(const UInt& a, unsigned b)
-{
-    return detail::call2<UInt>(
-        a, detail::uintConstantOn(a, b), ValueType::UInt, "max");
-}
+UInt max(const UInt& a, unsigned b);
 
 namespace detail
 {
@@ -3591,20 +3806,11 @@ Result matrixMul(const A& a, const B& b)
 
 // Matrix * vector, e.g. a 2D rotation applied to a texture coordinate or an MVP
 // transform applied to a clip-space position.
-inline Float2 operator*(const Float2x2& matrix, const Float2& vector)
-{
-    return detail::matrixMul<Float2>(matrix, vector);
-}
+Float2 operator*(const Float2x2& matrix, const Float2& vector);
 
-inline Float3 operator*(const Float3x3& matrix, const Float3& vector)
-{
-    return detail::matrixMul<Float3>(matrix, vector);
-}
+Float3 operator*(const Float3x3& matrix, const Float3& vector);
 
-inline Float4 operator*(const Float4x4& matrix, const Float4& vector)
-{
-    return detail::matrixMul<Float4>(matrix, vector);
-}
+Float4 operator*(const Float4x4& matrix, const Float4& vector);
 
 // Vector * matrix, which is the same product against the matrix's rows rather
 // than its columns - what a shader writes to go back through an orientation
@@ -3612,35 +3818,64 @@ inline Float4 operator*(const Float4x4& matrix, const Float4& vector)
 // spell it. It needs no per-backend form of its own beyond the one the product
 // already has: MSL's * and HLSL's mul() both read the left operand as a row
 // vector when it is the one on the left.
-inline Float2 operator*(const Float2& vector, const Float2x2& matrix)
-{
-    return detail::matrixMul<Float2>(vector, matrix);
-}
+Float2 operator*(const Float2& vector, const Float2x2& matrix);
 
-inline Float3 operator*(const Float3& vector, const Float3x3& matrix)
-{
-    return detail::matrixMul<Float3>(vector, matrix);
-}
+Float3 operator*(const Float3& vector, const Float3x3& matrix);
 
-inline Float4 operator*(const Float4& vector, const Float4x4& matrix)
-{
-    return detail::matrixMul<Float4>(vector, matrix);
-}
+Float4 operator*(const Float4& vector, const Float4x4& matrix);
 
 // Matrix * matrix, e.g. composing two rotations, or model/view/projection.
-inline Float2x2 operator*(const Float2x2& a, const Float2x2& b)
+Float2x2 operator*(const Float2x2& a, const Float2x2& b);
+
+Float3x3 operator*(const Float3x3& a, const Float3x3& b);
+
+Float4x4 operator*(const Float4x4& a, const Float4x4& b);
+
+// The same three products for the shapes the overloads above do not name: a
+// CxR matrix takes a C-vector on its right and an R-vector on its left, and a
+// KxR one times a CxK one is CxR. Shapes that do not agree have no overload.
+//
+// The f16 matrices take these for every shape, the square ones included, with
+// vectors and matrices of their own family only.
+template <ShaderMatrixLike M>
+    requires(M::columns != M::rows || M::isHalf)
+VectorOfFamily<M::rows, M::isHalf>
+    operator*(const M& matrix, const VectorOfFamily<M::columns, M::isHalf>& vector)
 {
-    return detail::matrixMul<Float2x2>(a, b);
+    return detail::matrixMul<VectorOfFamily<M::rows, M::isHalf>>(matrix, vector);
 }
 
-inline Float3x3 operator*(const Float3x3& a, const Float3x3& b)
+template <ShaderMatrixLike M>
+    requires(M::columns != M::rows || M::isHalf)
+VectorOfFamily<M::columns, M::isHalf>
+    operator*(const VectorOfFamily<M::rows, M::isHalf>& vector, const M& matrix)
 {
-    return detail::matrixMul<Float3x3>(a, b);
+    return detail::matrixMul<VectorOfFamily<M::columns, M::isHalf>>(vector, matrix);
 }
 
-inline Float4x4 operator*(const Float4x4& a, const Float4x4& b)
+template <ShaderMatrixLike A, ShaderMatrixLike B>
+    requires(A::isHalf == B::isHalf && A::columns == B::rows
+             && (A::isHalf || !(A::columns == A::rows && B::columns == B::rows)))
+MatrixOfFamily<B::columns, A::rows, A::isHalf> operator*(const A& a, const B& b)
 {
-    return detail::matrixMul<Float4x4>(a, b);
+    return detail::matrixMul<MatrixOfFamily<B::columns, A::rows, A::isHalf>>(a, b);
+}
+
+// The elementwise sum and difference of two matrices of one shape and family.
+template <ShaderMatrixLike A, ShaderMatrixLike B>
+    requires(A::isHalf == B::isHalf && A::columns == B::columns
+             && A::rows == B::rows)
+MatrixBase<A> operator+(const A& a, const B& b)
+{
+    return detail::binaryOp<MatrixBase<A>>('+', a, b);
+}
+
+template <ShaderMatrixLike A, ShaderMatrixLike B>
+    requires(A::isHalf == B::isHalf && A::columns == B::columns
+             && A::rows == B::rows)
+MatrixBase<A> operator-(const A& a, const B& b)
+{
+    return detail::binaryOp<MatrixBase<A>>('-', a, b);
 }
 
 // A matrix scaled by a scalar, on either side and by a handle or a literal.
@@ -3648,67 +3883,74 @@ inline Float4x4 operator*(const Float4x4& a, const Float4x4& b)
 // multiplies every element, which both languages spell with the operator, and
 // which a transpose leaves alone - so HLSL needs nothing extra for it even
 // though it is holding the matrix the other way up.
-#define EACP_MATRIX_SCALE(Matrix)                                                   \
-    template <ShaderScalarLike S>                                                   \
+#define EACP_MATRIX_SCALE(Matrix, Scalar)                                           \
+    template <ShaderShape<Scalar> S>                                                \
     Matrix operator*(const Matrix& matrix, const S& scalar)                         \
     {                                                                               \
         return detail::binaryOp<Matrix>('*', matrix, scalar);                       \
     }                                                                               \
                                                                                     \
-    template <ShaderScalarLike S>                                                   \
+    template <ShaderShape<Scalar> S>                                                \
     Matrix operator*(const S& scalar, const Matrix& matrix)                         \
     {                                                                               \
         return detail::binaryOp<Matrix>('*', scalar, matrix);                       \
     }                                                                               \
                                                                                     \
-    inline Matrix operator*(const Matrix& matrix, float scalar)                     \
-    {                                                                               \
-        return detail::scalarOp<Matrix>('*', matrix, scalar);                       \
-    }                                                                               \
+    Matrix operator*(const Matrix& matrix, float scalar);                           \
+    Matrix operator*(float scalar, const Matrix& matrix);                           \
                                                                                     \
-    inline Matrix operator*(float scalar, const Matrix& matrix)                     \
-    {                                                                               \
-        return detail::scalarOpLeft<Matrix>('*', scalar, matrix);                   \
-    }                                                                               \
-                                                                                    \
-    template <ShaderScalarLike S>                                                   \
+    template <ShaderShape<Scalar> S>                                                \
     Matrix operator/(const Matrix& matrix, const S& scalar)                         \
     {                                                                               \
         return detail::binaryOp<Matrix>('/', matrix, scalar);                       \
     }                                                                               \
                                                                                     \
-    inline Matrix operator/(const Matrix& matrix, float scalar)                     \
-    {                                                                               \
-        return detail::scalarOp<Matrix>('/', matrix, scalar);                       \
-    }
+    Matrix operator/(const Matrix& matrix, float scalar);
 
-EACP_MATRIX_SCALE(Float2x2)
-EACP_MATRIX_SCALE(Float3x3)
-EACP_MATRIX_SCALE(Float4x4)
+EACP_MATRIX_SCALE(Float2x2, Float)
+EACP_MATRIX_SCALE(Float3x3, Float)
+EACP_MATRIX_SCALE(Float4x4, Float)
+EACP_MATRIX_SCALE(Float2x3, Float)
+EACP_MATRIX_SCALE(Float2x4, Float)
+EACP_MATRIX_SCALE(Float3x2, Float)
+EACP_MATRIX_SCALE(Float3x4, Float)
+EACP_MATRIX_SCALE(Float4x2, Float)
+EACP_MATRIX_SCALE(Float4x3, Float)
+EACP_MATRIX_SCALE(Half2x2, Half)
+EACP_MATRIX_SCALE(Half3x3, Half)
+EACP_MATRIX_SCALE(Half4x4, Half)
+EACP_MATRIX_SCALE(Half2x3, Half)
+EACP_MATRIX_SCALE(Half2x4, Half)
+EACP_MATRIX_SCALE(Half3x2, Half)
+EACP_MATRIX_SCALE(Half3x4, Half)
+EACP_MATRIX_SCALE(Half4x2, Half)
+EACP_MATRIX_SCALE(Half4x3, Half)
 
 #undef EACP_MATRIX_SCALE
 
 // Builds a matrix from its columns. Column-major, matching Metal's
 // float4x4(c0, c1, c2, c3); the HLSL emitter transposes this construction, since
 // HLSL fills a matrix from rows rather than columns.
-inline Float2x2 float2x2(const Float2& c0, const Float2& c1)
-{
-    return detail::construct<Float2x2>(
-        *c0.graph, ValueType::Float2x2, {c0.node, c1.node});
-}
+Float2x2 float2x2(const Float2& c0, const Float2& c1);
 
-inline Float3x3 float3x3(const Float3& c0, const Float3& c1, const Float3& c2)
-{
-    return detail::construct<Float3x3>(
-        *c0.graph, ValueType::Float3x3, {c0.node, c1.node, c2.node});
-}
+Float3x3 float3x3(const Float3& c0, const Float3& c1, const Float3& c2);
 
-inline Float4x4
-    float4x4(const Float4& c0, const Float4& c1, const Float4& c2, const Float4& c3)
-{
-    return detail::construct<Float4x4>(
-        *c0.graph, ValueType::Float4x4, {c0.node, c1.node, c2.node, c3.node});
-}
+Float4x4
+    float4x4(const Float4& c0, const Float4& c1, const Float4& c2, const Float4& c3);
+
+Float2x3 float2x3(const Float3& c0, const Float3& c1);
+
+Float2x4 float2x4(const Float4& c0, const Float4& c1);
+
+Float3x2 float3x2(const Float2& c0, const Float2& c1, const Float2& c2);
+
+Float3x4 float3x4(const Float4& c0, const Float4& c1, const Float4& c2);
+
+Float4x2
+    float4x2(const Float2& c0, const Float2& c1, const Float2& c2, const Float2& c3);
+
+Float4x3
+    float4x3(const Float3& c0, const Float3& c1, const Float3& c2, const Float3& c3);
 
 // The transpose of a matrix, spelled the same in both backends and right in
 // both for the same reason the construction above is: HLSL holds transposed
@@ -3719,42 +3961,75 @@ inline Float4x4
 // rather than an omission here: neither MSL nor HLSL has one, so it would have
 // to be built out of a cofactor expansion per order - which is a function a
 // caller can write out of the nodes below, and not a node the graph is missing.
-inline Float2x2 transpose(const Float2x2& matrix)
-{
-    return detail::call<Float2x2>(matrix, ValueType::Float2x2, "transpose");
-}
+Float2x2 transpose(const Float2x2& matrix);
 
-inline Float3x3 transpose(const Float3x3& matrix)
-{
-    return detail::call<Float3x3>(matrix, ValueType::Float3x3, "transpose");
-}
+Float3x3 transpose(const Float3x3& matrix);
 
-inline Float4x4 transpose(const Float4x4& matrix)
-{
-    return detail::call<Float4x4>(matrix, ValueType::Float4x4, "transpose");
-}
+Float4x4 transpose(const Float4x4& matrix);
+
+// A non-square transpose changes the shape: CxR becomes RxC.
+Float3x2 transpose(const Float2x3& matrix);
+
+Float4x2 transpose(const Float2x4& matrix);
+
+Float2x3 transpose(const Float3x2& matrix);
+
+Float4x3 transpose(const Float3x4& matrix);
+
+Float2x4 transpose(const Float4x2& matrix);
+
+Float3x4 transpose(const Float4x3& matrix);
 
 // The determinant, which needs no such argument at all: a matrix and its
 // transpose have the same one, so the backends agree whatever each is holding.
-inline Float determinant(const Float2x2& matrix)
+Float determinant(const Float2x2& matrix);
+
+Float determinant(const Float3x3& matrix);
+
+Float determinant(const Float4x4& matrix);
+
+// The f16 matrices from their columns, transposed, and the determinant of a
+// square one - an f16 like everything else they compute.
+Half2x2 half2x2(const Half2& c0, const Half2& c1);
+
+Half3x3 half3x3(const Half3& c0, const Half3& c1, const Half3& c2);
+
+Half4x4 half4x4(const Half4& c0, const Half4& c1, const Half4& c2, const Half4& c3);
+
+Half2x3 half2x3(const Half3& c0, const Half3& c1);
+
+Half2x4 half2x4(const Half4& c0, const Half4& c1);
+
+Half3x2 half3x2(const Half2& c0, const Half2& c1, const Half2& c2);
+
+Half3x4 half3x4(const Half4& c0, const Half4& c1, const Half4& c2);
+
+Half4x2 half4x2(const Half2& c0, const Half2& c1, const Half2& c2, const Half2& c3);
+
+Half4x3 half4x3(const Half3& c0, const Half3& c1, const Half3& c2, const Half3& c3);
+
+template <ShaderMatrixLike M>
+    requires(M::isHalf)
+HalfMatrixOf<M::rows, M::columns> transpose(const M& matrix)
 {
-    return detail::call<Float>(matrix, ValueType::Float, "determinant");
+    using Result = HalfMatrixOf<M::rows, M::columns>;
+    return detail::call<Result>(matrix, ValueTypeOf<Result>::value, "transpose");
 }
 
-inline Float determinant(const Float3x3& matrix)
+template <ShaderMatrixLike M>
+    requires(M::isHalf && M::columns == M::rows)
+Half determinant(const M& matrix)
 {
-    return detail::call<Float>(matrix, ValueType::Float, "determinant");
+    return detail::call<Half>(matrix, ValueType::Half, "determinant");
 }
 
-inline Float determinant(const Float4x4& matrix)
-{
-    return detail::call<Float>(matrix, ValueType::Float, "determinant");
-}
-
-// A vector-constructor argument: any value handle (or derived member), or a
-// numeric literal that becomes a constant node.
+// A vector-constructor argument: any value handle (or derived member) of the
+// vector's float family, or a numeric literal that becomes a constant node.
 template <typename T>
-concept ShaderComponent = ShaderValueLike<T> || std::is_arithmetic_v<T>;
+concept ShaderComponent = FloatValueLike<T> || std::is_arithmetic_v<T>;
+
+template <typename T>
+concept HalfComponent = HalfValueLike<T> || std::is_arithmetic_v<T>;
 
 namespace detail
 {
@@ -3769,7 +4044,7 @@ constexpr int componentsOf()
 
 // The graph the constructed vector records into, taken from the first handle
 // argument (the constraint guarantees one exists).
-inline ShaderGraph* graphOf()
+constexpr ShaderGraph* graphOf()
 {
     return nullptr;
 }
@@ -3787,10 +4062,11 @@ ShaderGraph* graphOf(const First& first, const Rest&... rest)
 // reading .node directly is what lets a derived handle - a Uniform<Float3>, or
 // a Var<Float3> whose read is a node of its own - fill a component.
 template <typename T>
-int nodeOf(ShaderGraph& graph, const T& value)
+int nodeOf(ShaderGraph& graph, const T& value, ValueType type)
 {
     if constexpr (std::is_arithmetic_v<T>)
-        return graph.addConstant((float) value);
+        return isHalf(type) ? graph.addHalfConstant((float) value)
+                            : graph.addConstant((float) value);
     else
         return ShaderBase<T>(value).node;
 }
@@ -3801,7 +4077,7 @@ Result constructFrom(ValueType type, const Args&... args)
     auto& graph = *graphOf(args...);
 
     auto nodes = Vector<int> {};
-    (nodes.add(nodeOf(graph, args)), ...);
+    (nodes.add(nodeOf(graph, args, type)), ...);
 
     auto result = Result {};
     result.graph = &graph;
@@ -3817,6 +4093,12 @@ template <int Width, typename... Args>
 concept ComponentsFor = (ShaderComponent<Args> && ...)
                         && (detail::componentsOf<Args>() + ... + 0) == Width
                         && (ShaderValueLike<Args> || ...);
+
+// The f16 vectors' pack: Half handles and literals, which become f16 ones.
+template <int Width, typename... Args>
+concept HalfComponentsFor =
+    (HalfComponent<Args> && ...) && (detail::componentsOf<Args>() + ... + 0) == Width
+    && (ShaderValueLike<Args> || ...);
 
 // Vector constructors from any mix of value handles and numeric literals whose
 // components total the vector's width: float4(position, 0.0f, 1.0f),
@@ -3842,6 +4124,27 @@ Float4 float4(const Args&... args)
     return detail::constructFrom<Float4>(ValueType::Float4, args...);
 }
 
+template <typename... Args>
+    requires HalfComponentsFor<2, Args...>
+Half2 half2(const Args&... args)
+{
+    return detail::constructFrom<Half2>(ValueType::Half2, args...);
+}
+
+template <typename... Args>
+    requires HalfComponentsFor<3, Args...>
+Half3 half3(const Args&... args)
+{
+    return detail::constructFrom<Half3>(ValueType::Half3, args...);
+}
+
+template <typename... Args>
+    requires HalfComponentsFor<4, Args...>
+Half4 half4(const Args&... args)
+{
+    return detail::constructFrom<Half4>(ValueType::Half4, args...);
+}
+
 namespace detail
 {
 // The same machinery for the two integer families and the boolean one. It is
@@ -3858,7 +4161,7 @@ constexpr int handleComponentsOf()
         return componentCount(ValueTypeOf<ShaderHandle<T>>::value);
 }
 
-inline ShaderGraph* handleGraphOf()
+constexpr ShaderGraph* handleGraphOf()
 {
     return nullptr;
 }
@@ -3984,44 +4287,5 @@ template <typename... Args>
 Bool4 bool4(const Args&... args)
 {
     return detail::buildFrom<Bool4, ValueType::Bool>(args...);
-}
-
-// The four-wide packed reads, down here because they are the one pair spelled
-// in terms of float4(), which the vector builders below the conversions
-// declare. Both take their two words through read2 rather than through two
-// subscripts, so the eight bytes are a single load wherever the backend has
-// one and the unpacking is register arithmetic over what it brought back.
-
-// Four halves, which is two words - and read as one record of two floats rather
-// than as two subscripts, so the eight bytes are a single load wherever the
-// backend has one. The index counts records of four halves, so element k of the
-// buffer is readHalf(k) and readHalf4(k / 4) component k % 4, on the layout
-// readHalf2 already fixes: the low half of a word comes first.
-inline Float4 InputBuffer::readHalf4(const UInt& index) const
-{
-    auto words = read2(index);
-
-    return float4(unpackHalf2(asUInt(words.x())), unpackHalf2(asUInt(words.y())));
-}
-
-inline Float4 InputBuffer::readHalf4(unsigned index) const
-{
-    return readHalf4(detail::bufferIndex(graph, index));
-}
-
-// Four bfloat16s in two words, on exactly the terms readHalf4 sets: one record
-// read of two floats, so one load, and the widening is four shifts over what it
-// brought back.
-inline Float4 InputBuffer::readBFloat16x4(const UInt& index) const
-{
-    auto words = read2(index);
-
-    return float4(unpackBFloat16x2(asUInt(words.x())),
-                  unpackBFloat16x2(asUInt(words.y())));
-}
-
-inline Float4 InputBuffer::readBFloat16x4(unsigned index) const
-{
-    return readBFloat16x4(detail::bufferIndex(graph, index));
 }
 } // namespace eacp::GPU

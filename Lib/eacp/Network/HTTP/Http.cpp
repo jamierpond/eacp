@@ -1,15 +1,18 @@
 #include "Http.h"
 #include "HttpProtocol.h"
+#include <eacp/Core/Threads/Mutex.h>
+#include <eacp/Core/Threads/Thread.h>
+#include <eacp/Core/Utils/Files.h>
 #include <algorithm>
-#include <cctype>
 
+#include <array>
+#include <atomic>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
-#include <mutex>
 #include <random>
 #include <sstream>
 #include <system_error>
-#include <thread>
 
 namespace eacp::HTTP
 {
@@ -70,15 +73,13 @@ std::string generateBoundary()
 {
     auto rd = std::random_device();
     auto gen = std::mt19937(rd());
-    auto dist = std::uniform_int_distribution<>(0, 15);
-    auto chars = "0123456789abcdef";
+    auto dist = std::uniform_int_distribution<>(0, 255);
+    auto bytes = std::array<std::uint8_t, 8> {};
 
-    auto ss = std::stringstream();
-    ss << "----eacp";
-    for (int i = 0; i < 16; i++)
-        ss << chars[dist(gen)];
+    for (auto& byte: bytes)
+        byte = (std::uint8_t) dist(gen);
 
-    return ss.str();
+    return "----eacp" + Strings::toHex(bytes);
 }
 
 void appendFormFields(std::stringstream& body,
@@ -229,6 +230,7 @@ RangeProbe probeRangeSupport(const Request& req)
     head.parallelChunks = 1;
     head.progress = nullptr;
     head.headers.erase("Range");
+    preferIdentityEncoding(head);
 
     auto response = httpRequest(head);
 
@@ -247,18 +249,9 @@ RangeProbe probeRangeSupport(const Request& req)
     if (!probe.supportsRanges)
         return probe;
 
-    auto contentLength = findHeaderIgnoringCase(response.headers, "Content-Length");
-    if (contentLength.empty())
-        return probe;
-
-    try
-    {
-        probe.totalBytes = std::stoll(contentLength);
-    }
-    catch (...)
-    {
-        probe.totalBytes = -1;
-    }
+    probe.totalBytes =
+        parseByteCount(findHeaderIgnoringCase(response.headers, "Content-Length"))
+            .value_or(-1);
 
     return probe;
 }
@@ -303,10 +296,12 @@ std::string downloadChunk(const Request& sourceReq,
 {
     auto worker = sourceReq;
     worker.parallelChunks = 1;
+    worker.resumeDownload = false;
     worker.type = "GET";
     worker.progress = &progress;
     worker.headers["Range"] =
         "bytes=" + std::to_string(range.start) + "-" + std::to_string(range.end);
+    preferIdentityEncoding(worker);
 
     auto res = downloadFile(worker, destPath);
 
@@ -324,19 +319,19 @@ class ErrorRecorder
 public:
     void record(std::string message)
     {
-        auto lock = std::lock_guard(mutex);
+        auto lock = Threads::ScopedLock(mutex);
         if (firstError.empty())
             firstError = std::move(message);
     }
 
     std::string take()
     {
-        auto lock = std::lock_guard(mutex);
+        auto lock = Threads::ScopedLock(mutex);
         return firstError;
     }
 
 private:
-    std::mutex mutex;
+    Threads::Mutex mutex;
     std::string firstError;
 };
 
@@ -354,11 +349,12 @@ void propagateCancelToChunks(OwnedVector<DownloadProgress>& chunkProgress)
         chunkProgress[i]->cancel.store(true);
 }
 
-std::thread launchProgressAggregator(DownloadProgress* aggregate,
-                                     OwnedVector<DownloadProgress>& chunkProgress,
-                                     std::atomic<bool>& shouldStop)
+Threads::Thread
+    launchProgressAggregator(DownloadProgress* aggregate,
+                             OwnedVector<DownloadProgress>& chunkProgress,
+                             std::atomic<bool>& shouldStop)
 {
-    return std::thread(
+    return Threads::Thread(
         [aggregate, &chunkProgress, &shouldStop]
         {
             while (!shouldStop.load())
@@ -372,16 +368,17 @@ std::thread launchProgressAggregator(DownloadProgress* aggregate,
                 }
                 Time::sleepMS(25);
             }
-        });
+        },
+        {.name = "HTTP Progress"});
 }
 
-Vector<std::thread> launchChunkWorkers(const Request& sourceReq,
-                                       const Vector<ChunkRange>& ranges,
-                                       OwnedVector<DownloadProgress>& progress,
-                                       const Vector<std::string>& chunkPaths,
-                                       ErrorRecorder& errors)
+Vector<Threads::Thread> launchChunkWorkers(const Request& sourceReq,
+                                           const Vector<ChunkRange>& ranges,
+                                           OwnedVector<DownloadProgress>& progress,
+                                           const Vector<std::string>& chunkPaths,
+                                           ErrorRecorder& errors)
 {
-    auto threads = Vector<std::thread>();
+    auto threads = Vector<Threads::Thread>();
     threads.reserve(ranges.size());
 
     for (auto i = 0; i < ranges.size(); ++i)
@@ -394,7 +391,8 @@ Vector<std::thread> launchChunkWorkers(const Request& sourceReq,
 
                 if (!message.empty())
                     errors.record(std::move(message));
-            });
+            },
+            Threads::ThreadOptions {.name = "HTTP Chunk " + std::to_string(i)});
     }
 
     return threads;
@@ -500,9 +498,139 @@ Response downloadFileParallel(const Request& req, const std::string& filePath)
     return response;
 }
 
+namespace
+{
+std::int64_t existingFileSize(const std::string& filePath)
+{
+    auto ec = std::error_code();
+    auto size = std::filesystem::file_size(filePath, ec);
+    return ec ? 0 : (std::int64_t) size;
+}
+
+std::int64_t bytesToResumeFrom(const Request& req, const std::string& filePath)
+{
+    if (!req.resumeDownload || req.hasHeader("Range"))
+        return 0;
+
+    return existingFileSize(filePath);
+}
+
+Request withRangeFrom(const Request& req, std::int64_t offset)
+{
+    auto ranged = req;
+    ranged.headers["Range"] = "bytes=" + std::to_string(offset) + "-";
+    preferIdentityEncoding(ranged);
+    return ranged;
+}
+
+// A 206 that stops short of the end - a server that caps how much one range
+// returns - leaves a file that is a correct but incomplete prefix, kept so a
+// later resume can carry on from it.
+std::string incompleteRemainderError(const Response& response,
+                                     const std::string& filePath)
+{
+    auto range =
+        parseContentRange(findHeaderIgnoringCase(response.headers, "Content-Range"));
+
+    if (range.total < 0 || existingFileSize(filePath) == range.total)
+        return {};
+
+    return "The server sent bytes " + std::to_string(range.first) + "-"
+           + std::to_string(range.last) + " of " + std::to_string(range.total)
+           + "; the download is incomplete";
+}
+
+Response finishAppended(Response response, const std::string& filePath)
+{
+    response.error = incompleteRemainderError(response, filePath);
+    response.statusCode = response.error.empty() ? 200 : 0;
+    return response;
+}
+
+bool fileIsAlreadyWhole(const Response& response, std::int64_t fileSize)
+{
+    auto range =
+        parseContentRange(findHeaderIgnoringCase(response.headers, "Content-Range"));
+    return response.statusCode == 416 && range.total == fileSize;
+}
+
+bool restartsFromScratch(const Response& response)
+{
+    return response.statusCode == 416 || response.statusCode == 206;
+}
+
+void reportWholeFile(DownloadProgress* progress, std::int64_t fileSize)
+{
+    if (progress == nullptr)
+        return;
+
+    progress->bytesReceived.store(fileSize);
+    progress->totalBytes.store(fileSize);
+}
+
+void resetProgress(DownloadProgress* progress)
+{
+    if (progress == nullptr)
+        return;
+
+    progress->bytesReceived.store(0);
+    progress->totalBytes.store(-1);
+}
+
+Response downloadResuming(const Request& req, const std::string& filePath)
+{
+    auto offset = bytesToResumeFrom(req, filePath);
+
+    if (offset <= 0)
+        return downloadFileFrom(req, filePath, 0);
+
+    auto response = downloadFileFrom(withRangeFrom(req, offset), filePath, offset);
+
+    if (!response.error.empty())
+        return response;
+
+    auto write = downloadWriteFor(response.statusCode, response.headers, offset);
+
+    if (write == DownloadWrite::Append)
+        return finishAppended(std::move(response), filePath);
+
+    if (write == DownloadWrite::Replace)
+        return response;
+
+    if (fileIsAlreadyWhole(response, offset))
+    {
+        reportWholeFile(req.progress, offset);
+        response.statusCode = 200;
+        response.content.clear();
+        return response;
+    }
+
+    if (!restartsFromScratch(response))
+        return response;
+
+    resetProgress(req.progress);
+    return downloadFileFrom(req, filePath, 0);
+}
+
+bool resumesExistingFile(const Request& req, const std::string& filePath)
+{
+    return bytesToResumeFrom(req, filePath) > 0;
+}
+} // namespace
+
+Response downloadFile(const Request& req, const std::string& filePath)
+{
+    auto response = downloadResuming(req, filePath);
+
+    if (req.progress)
+        req.progress->done.store(true);
+
+    return response;
+}
+
 Response Request::downloadTo(const std::string& filePath) const
 {
-    if (parallelChunks > 1)
+    if (parallelChunks > 1 && !resumesExistingFile(*this, filePath))
     {
         auto res = downloadFileParallel(*this, filePath);
         if (progress)
@@ -514,27 +642,10 @@ Response Request::downloadTo(const std::string& filePath) const
 
 namespace
 {
-void appendDecodedPercentEscape(std::string& out, const std::string& src, int& i)
+bool isUnreservedUrlChar(char c)
 {
-    auto hi = Strings::hexCharToInt(src[(std::size_t) i + 1]);
-    auto lo = Strings::hexCharToInt(src[(std::size_t) i + 2]);
-
-    if (hi < 0 || lo < 0)
-    {
-        out.push_back('%');
-        return;
-    }
-
-    out.push_back((char) ((hi << 4) | lo));
-    i += 2;
-}
-} // namespace
-
-namespace
-{
-bool isUnreservedUrlChar(unsigned char c)
-{
-    return std::isalnum(c) != 0 || c == '-' || c == '_' || c == '.' || c == '~';
+    return Strings::isAsciiAlphanumeric(c) || c == '-' || c == '_' || c == '.'
+           || c == '~';
 }
 
 void appendPercentEscape(std::string& out, unsigned char c)
@@ -554,7 +665,7 @@ std::string urlEncode(const std::string& text)
 
     for (auto c: text)
     {
-        if (isUnreservedUrlChar((unsigned char) c))
+        if (isUnreservedUrlChar(c))
             result.push_back(c);
         else
             appendPercentEscape(result, (unsigned char) c);
@@ -565,54 +676,184 @@ std::string urlEncode(const std::string& text)
 
 std::string urlDecode(const std::string& encoded)
 {
-    auto result = std::string();
-    result.reserve(encoded.size());
-
-    for (auto i = 0; i < (int) encoded.size(); ++i)
-    {
-        auto c = encoded[(std::size_t) i];
-
-        if (c == '+')
-            result.push_back(' ');
-        else if (c == '%' && i + 2 < (int) encoded.size())
-            appendDecodedPercentEscape(result, encoded, i);
-        else
-            result.push_back(c);
-    }
-
-    return result;
+    auto spaced = encoded;
+    std::replace(spaced.begin(), spaced.end(), '+', ' ');
+    return Strings::percentDecode(spaced);
 }
 
 namespace
 {
-void parseQueryPair(const std::string& pair, std::map<std::string, std::string>& out)
+void parseQueryPair(const std::string& pair, Vector<QueryParameter>& out)
 {
     if (pair.empty())
         return;
 
     auto eq = pair.find('=');
     if (eq == std::string::npos)
-        out[urlDecode(pair)] = "";
+        out.add({urlDecode(pair), {}});
     else
-        out[urlDecode(pair.substr(0, eq))] = urlDecode(pair.substr(eq + 1));
+        out.add({urlDecode(pair.substr(0, eq)), urlDecode(pair.substr(eq + 1))});
 }
 } // namespace
+
+Vector<QueryParameter> parseQueryParameters(const std::string& query)
+{
+    auto result = Vector<QueryParameter>();
+
+    for (const auto& pair: Strings::split(query, '&'))
+        parseQueryPair(pair, result);
+
+    return result;
+}
 
 std::map<std::string, std::string> parseQueryString(const std::string& query)
 {
     auto result = std::map<std::string, std::string>();
-    auto pos = std::size_t {0};
 
-    while (pos < query.size())
+    for (auto& parameter: parseQueryParameters(query))
+        result[parameter.name] = parameter.value;
+
+    return result;
+}
+
+std::string eacpUserAgent()
+{
+#ifdef EACP_VERSION_STRING
+    return std::string("eacp/") + EACP_VERSION_STRING;
+#else
+    return "eacp";
+#endif
+}
+
+namespace
+{
+struct UserAgentOverride
+{
+    Threads::Mutex mutex;
+    std::string agent;
+};
+
+UserAgentOverride& userAgentOverride()
+{
+    static auto instance = UserAgentOverride();
+    return instance;
+}
+
+// NSURLSession and HttpURLConnection name the app and system themselves
+// when a request adds no User-Agent; WinHTTP needs an agent to open a
+// session, and curl sends none at all.
+std::string platformFallbackUserAgent()
+{
+#if defined(__APPLE__) || defined(__ANDROID__)
+    return {};
+#else
+    return eacpUserAgent();
+#endif
+}
+} // namespace
+
+void setDefaultUserAgent(const std::string& agent)
+{
+    auto& state = userAgentOverride();
+    auto lock = Threads::ScopedLock(state.mutex);
+    state.agent = agent;
+}
+
+std::string defaultUserAgent()
+{
     {
-        auto amp = query.find('&', pos);
-        auto end = amp == std::string::npos ? query.size() : amp;
-        parseQueryPair(query.substr(pos, end - pos), result);
+        auto& state = userAgentOverride();
+        auto lock = Threads::ScopedLock(state.mutex);
 
-        if (amp == std::string::npos)
-            break;
-        pos = amp + 1;
+        if (!state.agent.empty())
+            return state.agent;
     }
+
+    return platformFallbackUserAgent();
+}
+
+namespace
+{
+std::string querySeparator(const std::string& base)
+{
+    if (base.find('?') == std::string::npos)
+        return "?";
+
+    return base.ends_with("?") || base.ends_with("&") ? "" : "&";
+}
+} // namespace
+
+URL::URL(const std::string& text)
+{
+    auto hash = text.find('#');
+    auto withoutFragment = text.substr(0, hash);
+    auto question = withoutFragment.find('?');
+    auto query = question == std::string::npos
+                     ? std::string()
+                     : withoutFragment.substr(question + 1);
+
+    base = query.empty() ? withoutFragment : withoutFragment.substr(0, question);
+    parameters = parseQueryParameters(query);
+
+    if (hash != std::string::npos)
+        fragment = text.substr(hash + 1);
+}
+
+URL URL::parse(const std::string& text)
+{
+    return URL(text);
+}
+
+URL& URL::addParameter(const std::string& name, const std::string& value)
+{
+    parameters.add({name, value});
+    return *this;
+}
+
+std::string URL::getParameter(const std::string& name) const
+{
+    for (auto& parameter: parameters)
+        if (parameter.name == name)
+            return parameter.value;
+
+    return {};
+}
+
+bool URL::hasParameter(const std::string& name) const
+{
+    for (auto& parameter: parameters)
+        if (parameter.name == name)
+            return true;
+
+    return false;
+}
+
+std::string URL::query() const
+{
+    auto result = std::string();
+
+    for (auto& parameter: parameters)
+    {
+        if (!result.empty())
+            result.push_back('&');
+
+        result += urlEncode(parameter.name);
+        result.push_back('=');
+        result += urlEncode(parameter.value);
+    }
+
+    return result;
+}
+
+std::string URL::toString() const
+{
+    auto result = base;
+
+    if (!parameters.empty())
+        result += querySeparator(base) + query();
+
+    if (!fragment.empty())
+        result += "#" + fragment;
 
     return result;
 }

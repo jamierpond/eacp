@@ -4,10 +4,13 @@
 #include <glslang/Public/ResourceLimits.h>
 #include <glslang/Public/ShaderLang.h>
 
-#include <mutex>
-
 namespace eacp::GPU::Spirv
 {
+bool CompileResult::succeeded() const
+{
+    return !words.empty();
+}
+
 namespace
 {
 constexpr auto glslVersion = 450;
@@ -47,9 +50,12 @@ const char* stagePreamble(Stage stage)
     return "";
 }
 
+// The column beside the line in every diagnostic (`0:12:5:`), which is what
+// a ShaderLibrary's compilation info reads; it changes only the log's text.
 EShMessages spirvMessages()
 {
-    return static_cast<EShMessages>(EShMsgSpvRules | EShMsgVulkanRules);
+    return static_cast<EShMessages>(EShMsgSpvRules | EShMsgVulkanRules
+                                    | EShMsgDisplayErrorColumn);
 }
 
 void appendTo(std::string& log, const char* text)
@@ -67,8 +73,32 @@ void appendTo(std::string& log, const char* text)
 // still inside glslang.
 void initializeGlslang()
 {
-    static auto once = std::once_flag {};
-    std::call_once(once, [] { glslang::InitializeProcess(); });
+    [[maybe_unused]] static const auto initialised = []
+    {
+        glslang::InitializeProcess();
+        return true;
+    }();
+}
+
+glslang::EShTargetClientVersion clientVersion(Target target)
+{
+    return target == Target::vulkan13Spirv16 ? glslang::EShTargetVulkan_1_3
+                                             : glslang::EShTargetVulkan_1_1;
+}
+
+glslang::EShTargetLanguageVersion spirvVersion(Target target)
+{
+    switch (target)
+    {
+        case Target::vulkan11Spirv13:
+            return glslang::EShTargetSpv_1_3;
+        case Target::vulkan11Spirv14:
+            return glslang::EShTargetSpv_1_4;
+        case Target::vulkan13Spirv16:
+            break;
+    }
+
+    return glslang::EShTargetSpv_1_6;
 }
 
 std::string warmUpSource()
@@ -79,7 +109,7 @@ std::string warmUpSource()
 }
 } // namespace
 
-CompileResult compileGlsl(Stage stage, const std::string& source)
+CompileResult compileGlsl(Stage stage, const std::string& source, Target target)
 {
     initializeGlslang();
 
@@ -96,12 +126,17 @@ CompileResult compileGlsl(Stage stage, const std::string& source)
                        language,
                        glslang::EShClientVulkan,
                        inputSemanticsVersion);
-    shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_3);
-    shader.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_6);
+    shader.setEnvClient(glslang::EShClientVulkan, clientVersion(target));
+    shader.setEnvTarget(glslang::EShTargetSpv, spirvVersion(target));
 
-    if (!shader.parse(GetDefaultResources(), glslVersion, false, spirvMessages()))
+    const auto parsed =
+        shader.parse(GetDefaultResources(), glslVersion, false, spirvMessages());
+
+    // A successful parse's log is its warnings.
+    appendTo(result.log, shader.getInfoLog());
+
+    if (!parsed)
     {
-        appendTo(result.log, shader.getInfoLog());
         appendTo(result.log, shader.getInfoDebugLog());
         return result;
     }
@@ -109,9 +144,11 @@ CompileResult compileGlsl(Stage stage, const std::string& source)
     auto program = glslang::TProgram {};
     program.addShader(&shader);
 
-    if (!program.link(spirvMessages()))
+    const auto linked = program.link(spirvMessages());
+    appendTo(result.log, program.getInfoLog());
+
+    if (!linked)
     {
-        appendTo(result.log, program.getInfoLog());
         appendTo(result.log, program.getInfoDebugLog());
         return result;
     }
@@ -136,7 +173,10 @@ CompileResult compileGlsl(Stage stage, const std::string& source)
 
 void warmUp()
 {
-    static auto once = std::once_flag {};
-    std::call_once(once, [] { compileGlsl(Stage::Compute, warmUpSource()); });
+    [[maybe_unused]] static const auto warmedUp = []
+    {
+        compileGlsl(Stage::Compute, warmUpSource());
+        return true;
+    }();
 }
 } // namespace eacp::GPU::Spirv

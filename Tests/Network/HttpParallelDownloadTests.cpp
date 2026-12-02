@@ -2,7 +2,6 @@
 #include <filesystem>
 #include <fstream>
 #include <system_error>
-#include <thread>
 
 using namespace nano;
 using eacp::HTTP::DownloadProgress;
@@ -16,27 +15,6 @@ using eacp::Threads::stopEventLoop;
 
 namespace
 {
-std::string baseUrl(int port)
-{
-    return "http://127.0.0.1:" + std::to_string(port);
-}
-
-std::string tempPath(const std::string& name)
-{
-    auto path = std::filesystem::temp_directory_path() / ("eacp-parallel-" + name);
-    std::error_code ec;
-    std::filesystem::remove(path, ec);
-    return path.string();
-}
-
-std::string readFile(const std::string& path)
-{
-    auto in = std::ifstream(path, std::ios::binary);
-    auto ss = std::stringstream();
-    ss << in.rdbuf();
-    return ss.str();
-}
-
 std::string makePayload(int size)
 {
     auto out = std::string();
@@ -108,18 +86,18 @@ struct ParallelOutcome
     bool eventLoopFinished = false;
 };
 
-void performDownload(Server& server,
-                     const Request& clientRequest,
-                     const std::string& destPath,
-                     ParallelOutcome& out,
-                     eacp::Time::MS timeout = eacp::Time::MS {15000})
+void performParallelDownload(Server& server,
+                             const Request& clientRequest,
+                             const std::string& destPath,
+                             ParallelOutcome& out,
+                             eacp::Time::MS timeout = eacp::Time::MS {15000})
 {
-    auto worker = std::thread();
+    auto worker = eacp::Threads::Thread();
     auto stopped = eacp::Threads::runEventLoopFor(
         timeout,
         [&]
         {
-            worker = std::thread(
+            worker.start(
                 [&]
                 {
                     out.response = clientRequest.downloadTo(destPath);
@@ -127,8 +105,7 @@ void performDownload(Server& server,
                 });
         });
 
-    if (worker.joinable())
-        worker.join();
+    worker.join();
 
     out.eventLoopFinished = stopped;
     server.stop();
@@ -161,8 +138,8 @@ auto tParallelDownloadReassembles =
     req.parallelChunks = 4;
 
     auto out = ParallelOutcome();
-    auto destination = tempPath("assembled.bin");
-    performDownload(server, req, destination, out);
+    auto destination = tempPath("parallel-assembled.bin");
+    performParallelDownload(server, req, destination, out);
 
     check(out.eventLoopFinished);
     check(out.response.error.empty());
@@ -194,8 +171,8 @@ auto tParallelFallsBackWhenNoRange =
     req.parallelChunks = 4;
 
     auto out = ParallelOutcome();
-    auto destination = tempPath("fallback.bin");
-    performDownload(server, req, destination, out);
+    auto destination = tempPath("parallel-fallback.bin");
+    performParallelDownload(server, req, destination, out);
 
     check(out.eventLoopFinished);
     check(out.response.error.empty());
@@ -221,8 +198,8 @@ auto tParallelFallsBackOnSmallFile =
     req.parallelChunks = 4;
 
     auto out = ParallelOutcome();
-    auto destination = tempPath("small.bin");
-    performDownload(server, req, destination, out);
+    auto destination = tempPath("parallel-small.bin");
+    performParallelDownload(server, req, destination, out);
 
     check(out.eventLoopFinished);
     check(out.response.error.empty());
@@ -237,8 +214,19 @@ auto tParallelReportsIntermediateProgress =
     auto body = makePayload(4 * 1024 * 1024 + 31);
     auto stats = RangeStats();
     auto chunkBytes = (std::int64_t) (body.size() / 4);
+    auto highestSeen = std::atomic<std::int64_t>(0);
 
-    auto staggeredHandler = [&](const Request& req)
+    auto waitUntilObserved = [&](std::int64_t bytes)
+    {
+        auto deadline = eacp::Time::Deadline {eacp::Time::MS {10000}};
+        while (highestSeen.load() < bytes && !deadline.expired())
+            eacp::Time::sleepMS(1);
+    };
+
+    // Each chunk is held back until the sampler has seen the aggregate
+    // include every chunk before it, so the progress climbs in steps the
+    // sampler is guaranteed to observe however the threads are scheduled.
+    auto steppedHandler = [&](const Request& req)
     {
         auto res = handleRangeRequest(req, body, stats, true);
         if (req.type != "HEAD" && res.statusCode == 206)
@@ -247,19 +235,13 @@ auto tParallelReportsIntermediateProgress =
             auto rest = rangeHeader.substr(std::string("bytes=").size());
             auto start = std::stoll(rest.substr(0, rest.find('-')));
             auto chunkIndex = start / chunkBytes;
-            // Stagger each chunk's completion so the aggregate progress
-            // climbs in visible steps. The plateau between steps must
-            // comfortably outlast the progress aggregator's publish
-            // interval (25ms, see launchProgressAggregator) or a loaded
-            // CI runner can collapse several steps into one sample and
-            // starve the >=3 distinct-values check below.
-            eacp::Time::sleepMS(100 * (int) chunkIndex);
+            waitUntilObserved(chunkIndex * chunkBytes);
         }
         return res;
     };
 
     auto server = makePoolServer();
-    check(server.listen(0, staggeredHandler));
+    check(server.listen(0, steppedHandler));
     auto port = server.boundPort();
 
     auto progress = DownloadProgress();
@@ -270,7 +252,7 @@ auto tParallelReportsIntermediateProgress =
     auto samplerStop = std::atomic<bool>(false);
     auto distinctValues = std::atomic<int>(0);
     auto sawIntermediate = std::atomic<bool>(false);
-    auto sampler = std::thread(
+    auto sampler = eacp::Threads::Thread(
         [&]
         {
             auto lastSeen = std::int64_t(-1);
@@ -283,6 +265,8 @@ auto tParallelReportsIntermediateProgress =
                     lastSeen = received;
                     distinctValues.fetch_add(1);
                 }
+                if (received > highestSeen.load())
+                    highestSeen.store(received);
                 if (total > 0 && received > 0 && received < total)
                     sawIntermediate.store(true);
                 eacp::Time::sleepMS(1);
@@ -290,8 +274,8 @@ auto tParallelReportsIntermediateProgress =
         });
 
     auto out = ParallelOutcome();
-    auto destination = tempPath("intermediate.bin");
-    performDownload(server, req, destination, out);
+    auto destination = tempPath("parallel-intermediate.bin");
+    performParallelDownload(server, req, destination, out);
 
     samplerStop.store(true);
     sampler.join();
@@ -319,8 +303,8 @@ auto tParallelChunksOneSkipsProbe =
     req.parallelChunks = 1;
 
     auto out = ParallelOutcome();
-    auto destination = tempPath("single.bin");
-    performDownload(server, req, destination, out);
+    auto destination = tempPath("parallel-single.bin");
+    performParallelDownload(server, req, destination, out);
 
     check(out.eventLoopFinished);
     check(stats.headCount.load() == 0);

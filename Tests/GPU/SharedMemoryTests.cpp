@@ -1,4 +1,4 @@
-#include "Common.h"
+#include "CpuCrossCheck.h"
 
 // The one thing a reduction cannot rule out.
 //
@@ -13,7 +13,10 @@
 using namespace nano;
 using namespace eacp;
 using namespace eacp::GPU;
+using namespace eacp::GPU::CrossChecks;
 
+namespace SharedMemoryTests
+{
 namespace
 {
 constexpr auto groupSize = ComputePass::threadGroupWidth;
@@ -51,48 +54,34 @@ struct ExchangeKernel final : ComputeProgram
 // wrote.
 auto tExchangeCrossesLanes = test("SharedMemory/everyThreadReadsAnotherLane") = []
 {
-    auto& device = Device::shared();
-
-    if (!device.isValid())
-        return;
-
-    auto output =
-        device.makeBuffer(sizeof(float) * threadCount, BufferUsage::Storage);
-
     auto kernel = ExchangeKernel {};
-    kernel.output = output;
-    kernel.prepare();
 
-    {
-        auto commands = device.makeCommandBuffer();
+    CrossCheck {kernel}
+        .output(kernel.output, threadCount, 0.f)
+        .agreeing()
+        .run(threadCount,
+             [&](const Readback& readback)
+             {
+                 const auto& values = readback.floats(kernel.output);
+                 auto correct = 0;
 
-        {
-            auto pass = commands.beginCompute();
-            pass.dispatch(kernel, threadCount);
-        }
+                 for (auto i = 0; i < threadCount; ++i)
+                 {
+                     auto base = (i / groupSize) * groupSize;
+                     auto expected =
+                         (float) (base + groupSize - 1 - (i % groupSize));
 
-        commands.commit();
-    }
+                     if (values[i] == expected)
+                         ++correct;
+                 }
 
-    float values[threadCount] = {};
-    output.read(values, sizeof(values));
+                 check(correct == threadCount, readback.name());
 
-    auto correct = 0;
-
-    for (auto i = 0; i < threadCount; ++i)
-    {
-        auto base = (i / groupSize) * groupSize;
-        auto expected = (float) (base + groupSize - 1 - (i % groupSize));
-
-        if (values[i] == expected)
-            ++correct;
-    }
-
-    check(correct == threadCount);
-
-    // And it is genuinely a reversal rather than the identity, which is what a
-    // kernel with unshared scratch would have produced.
-    check(values[0] != 0.f);
+                 // And it is genuinely a reversal rather than the identity,
+                 // which is what a kernel with unshared scratch would have
+                 // produced.
+                 check(values[0] != 0.f, readback.name());
+             });
 };
 
 namespace
@@ -149,18 +138,28 @@ struct WideElementKernel final : ComputeProgram
     EACP_SHADER(input, output)
 };
 
-// Past every budget any of the three backends reports: Vulkan's floor is 16 KB,
-// the two with a fixed number give 32 KB, and no Metal device reaches a
-// megabyte.
+// Just past the budget of the device it is built for, and no further. A
+// megabyte would be past every budget too, but Metal's compiler does not refuse
+// an array that size - MTLCompilerService crashes on it - and on CI's
+// virtualised macOS runners, every SimdMatrix build that failed with a bare
+// "Compilation failed" was running beside this case as it did. A few kilobytes
+// over is refused cleanly, with both numbers named.
+constexpr auto overBudgetSlackBytes = 4 * 1024;
+
 struct OverBudgetKernel final : ComputeProgram
 {
-    OverBudgetKernel() { compile(); }
+    explicit OverBudgetKernel(const Device& device)
+        : elements((device.maxThreadgroupMemory() + overBudgetSlackBytes)
+                   / (int) sizeof(float))
+    {
+        compile();
+    }
 
     void define() override
     {
         auto id = threadId();
         auto lane = localId();
-        auto tile = shared<Float>(1024 * 1024);
+        auto tile = shared<Float>(elements);
 
         write(tile, lane, input[id]);
         barrier();
@@ -168,6 +167,7 @@ struct OverBudgetKernel final : ComputeProgram
         ifThen(id < gridCount(), [&] { write(output, id, tile[lane]); });
     }
 
+    int elements;
     Uniform<InputBuffer> input;
     Uniform<OutputBuffer> output;
 
@@ -194,6 +194,8 @@ auto tThreadgroupBudgetIsReported =
 auto tKernelReportsWhatItDeclares =
     test("SharedMemory/aKernelReportsWhatItDeclares") = []
 {
+    auto expectedDiagnostics = TestSupport::ExpectedShaderDiagnostics {};
+
     auto& device = Device::shared();
 
     auto budgeted = BudgetedKernel {};
@@ -221,10 +223,11 @@ auto tKernelReportsWhatItDeclares =
     // backend - Metal refuses the pipeline, lavapipe hands back one that would
     // misbehave at dispatch - so the log line, not the pipeline's validity, is
     // what this asserts by exercising it.
-    auto over = OverBudgetKernel {};
+    auto over = OverBudgetKernel {device};
 
     check(over.threadgroupMemoryBytes() > device.maxThreadgroupMemory());
     check(!over.fitsThreadgroupMemory(device));
 
     over.prepare(device);
 };
+} // namespace SharedMemoryTests

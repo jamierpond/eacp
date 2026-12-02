@@ -182,47 +182,6 @@ Vector<DWRITE_FONT_AXIS_VALUE> axisValuesOf(IDWriteFontFace* face)
     return values;
 }
 
-// UTF-8 to UTF-16, remembering which byte each code unit came from, so a
-// glyph's cluster maps back to an offset in the text the caller gave.
-struct Utf16Text
-{
-    std::wstring units;
-    Vector<int> byteOf;
-};
-
-Utf16Text toUtf16(std::string_view text)
-{
-    auto result = Utf16Text {};
-    result.units.reserve(text.size());
-    result.byteOf.reserve(text.size() + 1);
-
-    auto index = 0;
-
-    while (index < (int) text.size())
-    {
-        const auto start = index;
-        const auto codepoint = decodeUtf8(text, index);
-
-        if (codepoint <= 0xFFFF)
-        {
-            result.units.push_back(static_cast<wchar_t>(codepoint));
-            result.byteOf.add(start);
-        }
-        else
-        {
-            const auto value = codepoint - 0x10000;
-            result.units.push_back(static_cast<wchar_t>(0xD800 + (value >> 10)));
-            result.units.push_back(static_cast<wchar_t>(0xDC00 + (value & 0x3FF)));
-            result.byteOf.add(start);
-            result.byteOf.add(start);
-        }
-    }
-
-    result.byteOf.add((int) text.size());
-
-    return result;
-}
-
 // One glyph run the layout would have drawn, kept instead: the face and
 // size it shaped in, and the glyphs with where they went.
 struct CollectedRun
@@ -241,8 +200,12 @@ struct CollectedRun
 
 // Whether two faces are the same font: the same files at the same index with
 // the same simulations. The layout hands out face objects of its own, so a
-// pointer comparison would number the requested face as a fallback.
-bool sameFontFace(IDWriteFontFace* a, IDWriteFontFace* b)
+// pointer comparison would number the requested face as a fallback. The
+// simulations `ignored` names are not compared: a layout asked for an italic
+// leans the face itself, which a face withholding that lean is still.
+bool sameFontFace(IDWriteFontFace* a,
+                  IDWriteFontFace* b,
+                  int ignored = DWRITE_FONT_SIMULATIONS_NONE)
 {
     if (a == b)
         return true;
@@ -250,7 +213,8 @@ bool sameFontFace(IDWriteFontFace* a, IDWriteFontFace* b)
     if (a == nullptr || b == nullptr)
         return false;
 
-    if (a->GetIndex() != b->GetIndex() || a->GetSimulations() != b->GetSimulations())
+    if (a->GetIndex() != b->GetIndex()
+        || (a->GetSimulations() & ~ignored) != (b->GetSimulations() & ~ignored))
         return false;
 
     const auto filesOf = [](IDWriteFontFace* face)
@@ -486,7 +450,8 @@ struct GlyphRasterizer::Native
         auto index = UINT32 {};
         auto exists = BOOL {};
 
-        return SUCCEEDED(collection->FindFamilyName(name.c_str(), &index, &exists))
+        return collection
+               && SUCCEEDED(collection->FindFamilyName(name.c_str(), &index, &exists))
                && exists;
     }
 
@@ -494,6 +459,13 @@ struct GlyphRasterizer::Native
     {
         auto index = UINT32 {};
         auto exists = BOOL {};
+
+        // A rasterizer that resolved nothing (no collection, no family) still
+        // gets asked for faces: metrics, shape and rasterize all come through
+        // here whether or not isValid(). It answers no face, which they treat
+        // as nothing to measure or draw.
+        if (!collection || family.empty())
+            return {};
 
         if (FAILED(collection->FindFamilyName(family.c_str(), &index, &exists))
             || !exists)
@@ -522,7 +494,12 @@ struct GlyphRasterizer::Native
         if (auto varied = alongItsOwnAxes(face, font.Get(), variant, simulations))
             return varied;
 
-        return withSimulations(face.Get(), simulations);
+        auto simulated = withSimulations(face.Get(), simulations);
+
+        if (withholdsSyntheticItalic(variant))
+            return withoutOblique(simulated);
+
+        return simulated;
     }
 
     // The face moved along its own variation axes to the weight and slant the
@@ -576,10 +553,25 @@ struct GlyphRasterizer::Native
             && font->GetWeight() < DWRITE_FONT_WEIGHT_SEMI_BOLD)
             simulations |= DWRITE_FONT_SIMULATIONS_BOLD;
 
-        if (variant.italic && font->GetStyle() == DWRITE_FONT_STYLE_NORMAL)
+        if (wantsSyntheticItalic(variant,
+                                 font->GetStyle() != DWRITE_FONT_STYLE_NORMAL))
             simulations |= DWRITE_FONT_SIMULATIONS_OBLIQUE;
 
         return static_cast<DWRITE_FONT_SIMULATIONS>(simulations);
+    }
+
+    // A face matching handed back already leaning, which is what an italic
+    // whose synthesis is withheld must not be.
+    static ComPtr<IDWriteFontFace> withoutOblique(const ComPtr<IDWriteFontFace>& face)
+    {
+        const auto simulations = face->GetSimulations();
+
+        if ((simulations & DWRITE_FONT_SIMULATIONS_OBLIQUE) == 0)
+            return face;
+
+        return rebuiltWith(face.Get(),
+                           static_cast<DWRITE_FONT_SIMULATIONS>(
+                               simulations & ~DWRITE_FONT_SIMULATIONS_OBLIQUE));
     }
 
     static ComPtr<IDWriteFontFace>
@@ -588,6 +580,14 @@ struct GlyphRasterizer::Native
         if (simulations == DWRITE_FONT_SIMULATIONS_NONE)
             return face;
 
+        return rebuiltWith(face, simulations);
+    }
+
+    // The same face file and index built afresh with exactly these
+    // simulations, or the face as it was when it cannot be.
+    static ComPtr<IDWriteFontFace>
+        rebuiltWith(IDWriteFontFace* face, DWRITE_FONT_SIMULATIONS simulations)
+    {
         auto fileCount = UINT32 {};
 
         if (FAILED(face->GetFiles(&fileCount, nullptr)) || fileCount == 0)
@@ -621,7 +621,7 @@ struct GlyphRasterizer::Native
     // DirectWrite's matching, with what it lacks simulated.
     IDWriteFontFace* faceFor(const FontVariant& variant) const
     {
-        const auto key = weightClass(variant.weight) * 2 + (variant.italic ? 1 : 0);
+        const auto key = faceKeyOf(variant);
         auto found = variants.find(key);
 
         if (found != variants.end())
@@ -696,9 +696,14 @@ struct GlyphRasterizer::Native
     // the fallback's place in the table, added the first time it is met.
     int fontIndexOf(IDWriteFontFace* face,
                     float emSize,
-                    IDWriteFontFace* requested) const
+                    IDWriteFontFace* requested,
+                    const FontVariant& variant) const
     {
-        if (face == nullptr || sameFontFace(face, requested))
+        const auto ignored = withholdsSyntheticItalic(variant)
+                                 ? DWRITE_FONT_SIMULATIONS_OBLIQUE
+                                 : DWRITE_FONT_SIMULATIONS_NONE;
+
+        if (face == nullptr || sameFontFace(face, requested, ignored))
             return 0;
 
         for (auto index = 0; index < fallbacks.size(); ++index)
@@ -755,15 +760,16 @@ struct GlyphRasterizer::Native
 
         format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
 
-        const auto utf16 = toUtf16(text);
+        const auto utf16 = toUtf16WithByteOffsets(text);
         auto layout = ComPtr<IDWriteTextLayout>();
 
-        if (FAILED(factory->CreateTextLayout(utf16.units.c_str(),
-                                             static_cast<UINT32>(utf16.units.size()),
-                                             format.Get(),
-                                             1.0e6f,
-                                             1.0e6f,
-                                             layout.GetAddressOf())))
+        if (FAILED(factory->CreateTextLayout(
+                reinterpret_cast<const wchar_t*>(utf16.units.c_str()),
+                static_cast<UINT32>(utf16.units.size()),
+                format.Get(),
+                1.0e6f,
+                1.0e6f,
+                layout.GetAddressOf())))
             return result;
 
         if (const auto axes = axisValuesOf(requested); !axes.empty())
@@ -782,7 +788,7 @@ struct GlyphRasterizer::Native
         for (const auto& run: collector.runs)
         {
             const auto fontIndex =
-                fontIndexOf(run.face.Get(), run.emSize, requested);
+                fontIndexOf(run.face.Get(), run.emSize, requested, variant);
             auto pen = run.baselineX;
 
             for (auto index = 0; index < run.glyphs.size(); ++index)
@@ -809,7 +815,7 @@ struct GlyphRasterizer::Native
 
     GlyphBitmap rasterize(GlyphKey key,
                           const FontVariant& variant,
-                          const RasterRequest& request) const
+                          const RasterRequest& requestToUse) const
     {
         auto result = GlyphBitmap {};
         const auto at = faceOf(key, variant);
@@ -837,7 +843,7 @@ struct GlyphRasterizer::Native
         // CoreGraphics's does, so the request's lightText has nothing to say
         // here.
         if (!drawColorGlyph(run, result))
-            drawMask(run, result, request.subpixelX);
+            drawMask(run, result, requestToUse.subpixelX);
 
         return result;
     }

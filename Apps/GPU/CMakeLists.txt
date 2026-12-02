@@ -17,6 +17,10 @@ add_subdirectory(ComputeImage)
 # Non-blocking submission: CommandBuffer::commitAsync overlapping GPU work with
 # the CPU, measured against the blocking commit.
 add_subdirectory(AsyncCompute)
+
+# One kernel on both backends: ComputePass on the GPU and CpuCompute::Executor
+# on the CPU, compared and timed, and the CPU path alone where no device is.
+add_subdirectory(CpuCompute)
 add_subdirectory(Paths)
 
 # Analytic antialiasing in a kernel: coverage computed per pixel from a path's
@@ -41,6 +45,10 @@ add_subdirectory(StreamingStress)
 
 # Incremental sub-region texture uploads, the glyph-atlas pattern.
 add_subdirectory(TextureAtlas)
+
+# A GPUView made by a hot-reloaded factory: the host owns the view, and every
+# save destroys it and asks the fresh module image for a new one.
+add_subdirectory(HotReload)
 
 # These paint an overlay with the 2D Graphics::Context, so each needs the
 # native 2D tier rather than only a window and a glyph rasterizer.
@@ -79,9 +87,12 @@ if (EACP_HAS_TEXT)
     # faces: registerMemoryFont, and a weight asked of an axis rather than
     # matched.
     add_subdirectory(VariableFont)
+
+    # Shaders compiled on a worker thread behind a progress screen, then found
+    # in the device's library cache by the view that draws with them.
+    add_subdirectory(ShaderWarmUp)
 endif ()
 
-# Links eacp-video (macOS-only: AVFoundation + ScreenCaptureKit).
 if (APPLE AND NOT IOS)
     add_subdirectory(VideoRecorderGpu)
 endif ()

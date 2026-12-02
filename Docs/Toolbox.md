@@ -1,0 +1,314 @@
+# Toolbox
+
+What eacp's Core, Network and bundled dependencies already provide. Before
+writing any file-local helper, grep this file for the verb. If it is missing,
+add it to Core with a test rather than beside the call site. JSON goes through
+Miro reflection (`MIRO_REFLECT`, `toJSON`, `fromJSON`), never hand-walked.
+
+## Strings — `Core/Utils/Strings.h` (`eacp::Strings`)
+
+Everything here is locale-independent: "ASCII" helpers pass bytes above 0x7F
+through unchanged, and number parsing never reads `LC_NUMERIC`.
+
+- `trim(s)` — strip leading and trailing ASCII whitespace, as a new string
+- `trimmedView(s)` / `trimmedView(s, characters)` — the same as a view, or
+  stripping only `characters` (HTTP framing passes `" \t"`)
+- `nextLine(rest)` — the next line as a view, `\r\n` or `\n`, advancing `rest`
+- `forEachLine(text, visit)` — `nextLine` over the whole text
+- `lastNonEmptyLine(text)` — the last line with content
+- `lineContaining(text, needle)` — the first line containing a substring
+- `toLower(s)` / `toUpper(s)` — ASCII case
+- `toLowerAscii(c)` / `toUpperAscii(c)` — one character's ASCII case
+- `capitalize(s)` / `uncapitalize(s)` — change the first character's case
+- `equalsCaseInsensitive(a, b)` — ASCII case-insensitive compare, allocation-free
+- `startsWithCaseInsensitive(text, prefix)` / `endsWithCaseInsensitive(text, suffix)`
+- `isAsciiDigit(c)` / `isAsciiLetter(c)` / `isAsciiAlphanumeric(c)` /
+  `isAsciiSpace(c)` — ASCII character tests (space is ` \t\n\v\f\r`)
+- `split(text, delimiter, maximumParts)` / `join(parts, separator)` — empty pieces kept
+- `hexCharToInt(c)` — one hex digit to its value
+- `parseHex(text)` — hex text, optional `0x`, to `uint64_t`
+- `toHex(bytes)` — lowercase hex, two digits a byte
+- `formatHex(value)` — an integer's bit pattern, zero padded to its width
+- `percentDecode(text)` — `%XX` escapes to bytes, malformed `%` kept, `+` kept
+- `toString(value)` — strings, bool, char, enums and numbers to text
+- `concat(args...)` — `toString` of each argument, joined
+- `tryParse<T>(s)` — whole string to an integer, float or double, or nullopt
+- `tryParseBool(s)` — text to bool, or nullopt
+- `parseOr<T>(s, fallback)` — `tryParse` with a default
+- `tryParseInt` / `tryParseFloat` / `parseIntOr` / `parseFloatOr` — fixed-type
+  forms of `tryParse`, as strict: no whitespace, sign `+` or trailing text
+- `tryParseWholeNumber(text, base)` — digits only, no sign, to a non-negative `int64_t`
+- Not here: `startsWith`/`endsWith`/`contains` — use `std::string_view`'s own
+
+UTF-8, all strict (overlongs, surrogates, past U+10FFFF and truncated sequences
+become U+FFFD, one per maximal subpart) and none failing:
+
+- `decodeUtf8(text, index)` — one codepoint, advancing `index`
+- `appendUtf8(out, codepoint)` — encode one codepoint
+- `isUtf8Continuation(c)` — a `10xxxxxx` byte
+- `isValidUtf8(text)` / `sanitizeUtf8(text)` — check, or replace what is invalid
+- `truncateUtf8(text, maxBytes)` — a prefix that splits no sequence
+- `toUtf16(utf8)` / `appendUtf16(out, codepoint)` / `decodeUtf16(text, index)` /
+  `toUtf8(utf16)` — `std::u16string`, unpaired surrogates replaced
+- `widen(utf8)` / `narrow(wide)` — UTF-8 to and from `std::wstring`
+- `Text::toUtf16WithByteOffsets(text)` (`Text/Utf8.h`) — UTF-16 plus the byte
+  each unit came from, for platform shapers
+- Apple, plain C++ (`Core/Apple/CFStrings.h`): `toCFString(s)` — never null,
+  NULs kept, invalid UTF-8 replaced; `toStdString(CFStringRef)` — null-safe;
+  `CFRef<T>` (`Core/Apple/CFRef.h`) — move-only owner of a +1 reference
+- Apple, Objective-C (`Core/ObjC/Strings.h`, which includes the above):
+  `toNSString(s)` — never nil; `toStdString(NSString* | NSError* | NSData*)` —
+  nil-safe
+- Android (`Core/Android/Jni.h`): `Jni::toString(env, jstring)` / `Jni::toJava`
+  — through UTF-16, never modified UTF-8
+
+## Formatting — `Core/Utils/Format.h` (`eacp::Strings`)
+
+- `format(pattern, args...)` — fmt-style `{}` formatting, no fmt header needed
+- `vformat(pattern, args)` — the type-erased form under `format`
+- `shortestRoundTrip(float)` — the shortest text that parses back exactly
+
+## Logging and console — `Core/Utils/Logging.h`, `Core/Utils/Console.h`
+
+- `LOG(args...)` — timestamped log line, arguments `concat`ed
+- `LOGF(pattern, args...)` — timestamped log line through `Strings::format`
+- `logMessage(text)` — log one already-built line
+- `setLogFile(path)` — also write the log to a file
+- `getLogFile()` — the path `setLogFile` stored, empty when none
+- `Console::print(line)` / `Console::printError(line)` — plain stdout/stderr line
+
+## Files — `Core/Utils/Files.h` (`eacp::Files`)
+
+- `readFile(path)` — whole file as a string
+- `writeFile(path, bytes)` — replace a file with bytes (text overload in #177)
+- `writeFileAtomically(path, bytes | text)` — write to a sibling, then rename over
+- `appendFile(path, bytes | text)` — append to the end
+- `writeFileAt(path, offset, bytes)` — positional write, never truncates
+- `exists` / `isFile` / `isDirectory` — what is at a path
+- `createDirectories(dir)` — make a directory and its parents
+- `copyFile(from, to)` / `copyDirectory(from, to)` — copy, overwriting
+- `moveFile(from, to)` — rename, copy-and-remove across devices
+- `isSameFile(a, b)` — one file under two paths
+- `setExecutable(path)` — `chmod +x`; true on Windows
+- `readSymlink(path)` — a link's target as written
+- `removeFile(path)` — delete one file; `removeAll(path)` — delete a tree
+- `legalFileName(name)` — strip characters no filesystem allows
+- `nonexistentSibling(path)` / `nonexistentChild(dir, prefix, suffix)` — a free name
+- `matchesWildcard(name, pattern)` — `*`/`?` lists separated by `;` or `,`
+- `forEachEntry(dir, options, visitor)` — walk a directory, visitor steers
+- `listDirectory(dir, options)` — entries (path, kind, depth, hidden)
+- `listFiles(dir, options)` — file paths only; `DirectoryOptions` for recursion,
+  hidden, symlinks, pattern, errors
+- `openWithSystem(path)` — open with the default app
+- `revealInFileManager(path)` — show in Finder/Explorer/the parent folder
+- `executablePath()` / `applicationPath()` / `enclosingBundle(binary)` — where we run
+- `resourcesDirectory()` / `getBundleResourcePath(name)` — bundled resources
+- `filenameFromPath(path)` — the last component of a string path
+
+## Paths — `Core/Utils/FilePath.h` (`eacp::FilePath`)
+
+- `operator/`, `parentDirectory`, `fileName`, `stem`, `extension` — path parts
+- `hasExtension(ext)` / `withExtension(ext)` / `sibling(name)` — derived paths
+- `withSuffix(suffix)` — `a/b.tar` to `a/b.tar.lock`
+- `lexicallyNormal()` / `relativeTo(base)` — path algebra on the text
+- `isAbsolute`, `str`, `c_str`, `nativeString`, `wide`, `fromWide`, `fromNative`
+- `read()` — the file's contents
+- `homeDirectory`, `documentsDirectory`, `downloadsDirectory`, `desktopDirectory`,
+  `musicDirectory`, `moviesDirectory`, `picturesDirectory`, `tempDirectory`, `currentDirectory`
+- `appDataDirectory` / `cacheDirectory` — per-user data and cache roots
+- `appSupportDirectory()` / `appCacheDirectory()` — `<root>/<Company>/<App>`
+- `commonAppDataDirectory` / `applicationsDirectory` — machine-wide roots
+- `appGroupContainerDirectory(id)` — Apple app-group container
+
+## File objects — `Core/Utils/`
+
+- `File` (`File.h`) — `exists`, `isRegularFile`, `isUnder(root)`, `size`,
+  `modificationTime`, positional `read(offset, out)`
+- `FileWriter` (`FileWriter.h`) — open truncate/append, `write`, `seek`,
+  `position`, `flush`, `truncate`
+- `TemporaryFile` (`TemporaryFile.h`) — reserved temp path removed on destruction
+- `MemoryMappedFile` (`MemoryMappedFile.h`) — read-only map, `bytes()`, `text()`
+- `Files::FileWatcher` (`FileWatcher.h`) — poll paths, report changed files
+- `Files::SourceWatcher` (`SourceWatcher.h`) — `FileWatcher` over a source tree
+- `Windows::UniqueHandle` (`UniqueHandle-Windows.h`, Windows sources only) —
+  move-only owner of a kernel `HANDLE` closed with `CloseHandle`; null and
+  `INVALID_HANDLE_VALUE` are both empty; `get`, `release`, `reset`, `put()`
+  for out-parameters
+
+## Time — `Core/Utils/Time.h` (`eacp::Time`)
+
+- `MS` — a millisecond count, the unit every eacp API takes; `MS + MS`, `MS * int64`
+- `sleep(MS)` / `sleepMS(int)` — block the calling thread
+- `Deadline(timeout)` — `expired()`, `remaining()`
+- In #177, pending: `sinceEpoch()`, `formatIso8601(MS)`
+
+## Encoding and archives — `Core/Utils/Base64.h`, `Core/Utils/Hash.h`, `Core/Utils/Zip.h`
+
+- `Base64::encode(bytes)` / `Base64::decode(text)` — RFC 4648
+- `Hashing::fnv1a64(text)` — standard 64-bit FNV-1a, stable across builds
+- `Strings::formatHex(Hashing::fnv1a64(text))` — that hash as 16 lowercase hex digits
+- `Zip::Reader` — `entries`, `find`, `read`, `readText`, `extract`, `extractAll`
+- `Zip::Writer` — `add`, `addFile`, `addDirectory`, `finish`, `writeTo`
+- `Zip::compress` / `decompress` / `decompressText` — one zlib blob
+
+## Hashing — `Core/Utils/Sha256.h`
+
+- `Sha256` — `update(bytes | text)`, `finish()` to a `Sha256Digest`
+- `computeSha256Hex(text)` / `computeFileSha256(path)` / `computeFileSha256Hex(path)`
+
+## Small utilities — `Core/Utils/`
+
+- `Singleton::get<T>()` / `getImmortal<T>()` — function-static instance
+- `Pimpl<T>` — owning pointer-to-implementation
+- `Random` — `getNext(min, max)`, `get<T>(min, max)`, optional seed
+- `Range<T>` — `start`/`length`, `end`, `contains`, `empty`
+- `FixedSizeAny<Size, Alignment>` (`FixedSizeAny.h`) — `std::any` with inline
+  storage and no heap: `emplace<T>(args...)`, `get<T>()`, `holds<T>()`,
+  `hasValue`, `reset`, in-place construction from `inPlaceType<T>`; a type that
+  does not fit fails to compile, the wrong `get<T>` asserts. Neither copyable
+  nor movable. For a header member whose type only a `.cpp` names
+- `getEnv(name)` / `getEnvValue(name)` / `setEnv` / `unsetEnv` — `Environment.h`
+- `getEnvFlag(name)` / `getEnvBool(name)` (`Environment.h`) — an environment
+  switch through `Strings::tryParseBool` of the trimmed value; every `EACP_*`
+  flag is read this way, never compared with `"1"` by hand
+- `Containers.h` — `Vector`, `OwnedVector`, `Array`, `Span`, `OwningPointer`
+- `Broadcaster.h` — `Broadcaster`, `Listener`
+- `Maths/` — `Vec`, `Mat4`, `Constants.h`; include `Maths/Maths.h` directly,
+  `Core.h` does not
+
+## App — `Core/App/`
+
+- `Args::Parser` (`Args.h`) — bind options/flags to variables, `parse()`, help
+- `Apps::commandLineArgs()` / `setCommandLineArgs` (`AppEnvironment.h`)
+- `Apps::getAppEnvironment()` — headless flag and arguments
+- `runConsole(argc, argv, body)` (`App.h`) — command-line tool entry point
+- `Apps::quit`, `restart`, `openExternalURL`, `setAppBadge`, `setQuitHandler`
+- `Apps::addShutdownCallback(cb, ShutdownOrder)` / `createAppScoped<T>(args...)`
+  (`Shutdown.h`) — run or destroy at app shutdown (and `restart()`),
+  last-registered first; `ShutdownOrder::last` runs after every normal one,
+  and is where the shared pool's stop and the launched threads' join live
+- `chooseFile` / `chooseSaveFile` / `chooseDirectory` (+ `Async`) — pickers
+- `Clipboard::copyText`, `copyFiles`, `getText`, `hasText` (`Clipboard.h`)
+- `LoginItem.h` — launch at login
+
+## Platform — `Core/Platform/Platform.h`
+
+- `isMac`, `isIOS`, `isApple`, `isWindows`, `isAndroid`, `isLinux`,
+  `isLinuxFamily`, `isPosix`, `name()` — compile-time OS checks
+- `architectureName()` — `"arm64"` or `"x64"`
+- `isStandalone()` / `isDLL()` — app or plugin copy
+- `getAppName()`, `getCompanyName()`, `getAppVersion()` — from AppInfo
+- Not here: `isDebuggerAttached`
+
+## Processes — `Core/Process/Process.h` (`eacp::Processes`)
+
+- `run(options)` / `run(executable, args)` — blocking, returns `ProcessResult`
+- `runAsync(options)` — `Async<ProcessResult>` resolved on the main thread
+- `Process` — `writeToInput`, `closeInput`, `wait`, `terminate`, `kill`, `output`
+- `ProcessOptions` — `executable`, `arguments`, `workingDirectory`, `environment`,
+  `commandLine`, `captureOutput`, `mergeErrorOutput`, `onOutput`,
+  `newProcessGroup`, `killDescendants` (terminate/kill end the whole tree)
+- `tokeniseCommandLine(line)` — split a command line JUCE's way
+- `BuildRunner` (`BuildRunner.h`) — one command rerun on demand
+
+## Threads — `Core/Threads/`
+
+- `callAsync(func)` — run on the main thread
+- `callAfter(MS, func)` — run on the main thread later
+- `Timer(cb, MS | Hz)` — periodic callback
+- `Thread` — joining thread, `start`, `join`; `ThreadOptions` name
+  ("EACP Thread"), priority (`Normal`) and `realtime` (`RealtimeOptions`,
+  `forAudio`), a refusal falling back to `High` and reported by `isRealtime()`
+- `launch(body, ThreadOptions)` (`Thread.h`) — the fire-and-forget thread,
+  joined once finished and at shutdown, `restart()` included, by
+  `joinLaunchedThreads()` as a `ShutdownOrder::last` callback;
+  `.joinAtShutdown = false` for work that can block indefinitely, which
+  shutdown then abandons. `Thread::detach` lets a member thread go
+- `setCurrentThreadRealtime(options)` (`ThreadUtils.h`) — realtime for the
+  calling thread, true if it took
+- `ThreadPool` / `ThreadPool::shared()` (`ThreadPool.h`) — worker threads,
+  `submit(work | PoolTask)`, `cancelPending`, `waitUntilIdle`, `stop`;
+  `ThreadPoolOptions::thread` is each thread's `ThreadOptions`, realtime included
+- `TaskGroup` (`ThreadPool.h`) — a pool's tasks waited on and cancelled together
+- `setCurrentThreadName(name)` (`ThreadUtils.h`) — name the calling thread
+- `setCurrentThreadPriority(priority)` (`ThreadUtils.h`) — `Low`, `Normal`,
+  `High`; on desktop Linux only drops an inherited realtime policy
+- `Async<T>` / `AsyncPromise<T>` — `then(onValue, onError)`, `resolve`, `reject`
+- `runEventLoopFor(MS)` / `runEventLoopUntil(predicate, ...)` — pump the loop
+- `BinarySemaphore` / `TaskSemaphore` (`TaskSemaphore.h`) — wait with timeout
+- `Mutex` / `RecursiveMutex` + `ScopedLock` / `ScopedRecursiveLock`
+  (`Mutex.h`) — `lock`, `unlock`, `tryLock`, `ownsLock`, `mutex`. Used instead
+  of `<mutex>`, which the header never includes: the standard types are held
+  in a `FixedSizeAny` and reached only from `Mutex.cpp`. Not
+  constant-initialized, so not for a namespace-scope global; use a
+  function-local static
+- `ConditionVariable` (`Mutex.h`) — `notifyOne`/`notifyAll`, `wait`,
+  `waitFor(lock, MS[, pred])`, `waitUntil(lock, SteadyDeadline[, pred])`;
+  `SteadyDeadline::now()`/`after(MS)`/`from(steady_clock::time_point)`
+- `keepWindowsErrorReportingOn()` (`ThreadUtils-Windows.h`) — stop eacp hiding crashes from Windows Error Reporting
+
+## Plugins — `Core/Plugins/`
+
+- `DynamicLibrary` — `open`, `findSymbol`, `findFunction<F>`, `getFunctionNames`
+- `Plugins::unload(library, quiesce)` — close safely
+- `getCurrentModulePath()` / `getProductModulePath()` (`ModuleInfo.h`) — this
+  copy's own image, and the image that is the application
+- `EACP_CLAIM_COPY(address)` (`ClaimCopy.h`) + `eacp_claim_copy(target)` — a
+  launcher claims the eacp copy in a library it links as the application
+- `Reloadable` / `EACP_RELOADABLE` — hot reload (`Docs/HotReload.md`)
+
+## HTTP — `Network/HTTP/`, `Network/HTTPServer/` (`eacp::HTTP`)
+
+- `httpRequest(req)` / `Request::perform()` — blocking request
+- `downloadFile(req, path)` — stream a response to a file, resumable
+- `asyncRequest` / `asyncDownload` (`HttpAsync.h`) — callback on the main thread
+- `Request::post`, `addFormField`, `addFileField`, `addFileBytes` — multipart body
+- `URL` — `parse`, `addParameter`, `getParameter`, `query`, `toString`
+- `urlEncode` / `urlDecode` / `parseQueryString` / `parseQueryParameters`
+- `setDefaultUserAgent` / `eacpUserAgent`
+- `Server` — `get`, `post`, `put`, `del`, `addRoute`, `listen`, `boundPort`;
+  a path ending in `/*` matches every path under it
+- `Server::addStreamingRoute` / `RequestBodyReader` — handler pulls the body
+  (Content-Length or chunked) and can answer before reading it
+- `Request::bodyFilePath` — upload a file without loading it;
+  `Response::contentFilePath` — serve a file in slices
+- `Json::Server` / `Json::makeHandler` / `Json::setJson` — reflected JSON routes
+- `throwError(message, status)` / `makePlainTextResponse` — error responses
+- `Rpc::Server` / `Rpc::Client` (`HTTPRpc/`) — RPC over HTTP;
+  `Rpc::ClientOptions` carries each call's request timeouts
+- Not here: a server-side multipart parser
+
+## Other networking — `Network/`
+
+- `WebSocket::Connection` — `send`, `sendBinary`, `close`, `Callbacks`
+- `WebSocket::Server` — `listen`, `send`, `broadcast`, `close`, `clientCount`
+- `TCP::Connection` / `TCP::Listener` — `connect`, `send`, `receiveLine`, `accept`
+- `IPC::Messenger` / `MessageServer` — named local message channel
+- `IPC::Lock` / `ScopedLock` — named cross-process lock
+- `OnlineResource` / `OnlineResources` — fetch-once files, registry
+
+## ea_data_structures (`EA::`, re-exported into `eacp`)
+
+- `Vector<T>` — `add`, `create`, `insert`, `contains`, `addIfNotThere`,
+  `removeAllMatches`, `removeIndexesMatching`, `addFrom`, `size`
+- `OwnedVector<T>` — vector of owned pointers, `createNew`, `removeItem`
+- `Array<T, N>`, `Span<T>`, `OwningPointer<T>` / `makeOwned`
+- `MapUtils::get(map, key)` — pointer or null; `get(map, key, default)` — value
+- `MapUtils::contains(map, key)`
+- `Vectors::` — `find`, `findIf`, `contains`, `getIndexOf`, `getIndexIf`, `countIf`,
+  `eraseIf`, `removeFirstMatch`, `removeAt`, `filter`, `transform`, `fold`,
+  `sort`, `stableSort`, `insertSorted`, `lowerBoundIndex`, `reverse`, `fill`
+- `Ranges::map` / `linearMap` — rescale a value between ranges
+- `Broadcaster` / `Listener` — change notification
+- `Structures/`: `Fifo`, `CircularBuffer`, `StaticVector`, `SmallVector`,
+  `MapVector`, `CopyOnWrite`
+
+## Miro (`Miro::`)
+
+- `MIRO_REFLECT(fields...)` — make a struct serialisable
+- `toJSON(value)` / `fromJSON(value, json)` / `createFromJSON<T>(json)`
+- `toJSONString(value, indent)` / `createFromJSONString<T>(text)`
+- `Json::parse(text)` / `Json::print(value)` — raw JSON values
+- `toXML` / `toXMLString` / `createFromXML` / `createFromXMLString`
+- `enumNames<T>()` / `enumToString` / `enumFromString<T>` — enum text
+- Not here: a binary serialiser

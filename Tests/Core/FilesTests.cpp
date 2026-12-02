@@ -1,13 +1,14 @@
 #include "AllocationCount.h"
 #include "Common.h"
 #include <eacp/Core/Utils/StdPath.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <new>
 #include <filesystem>
 #include <fstream>
-#include <thread>
+#include <vector>
 
 using namespace nano;
 using eacp::File;
@@ -23,78 +24,44 @@ auto tExecutablePath = test("Files/executablePathIsThisBinary") = []
 
 namespace
 {
-std::filesystem::path scratchDirectory(const std::string& name)
-{
-    auto dir = std::filesystem::temp_directory_path() / ("eacp-files-" + name);
-
-    std::filesystem::remove_all(dir);
-    std::filesystem::create_directories(dir);
-
-    return dir;
-}
-
-void write(const std::filesystem::path& path, const std::string& contents)
-{
-    auto out = std::ofstream {path, std::ios::binary | std::ios::trunc};
-    out.write(contents.data(), static_cast<std::streamsize>(contents.size()));
-}
-
-std::string read(const std::filesystem::path& path)
-{
-    return eacp::Files::readFile(FilePath {path});
-}
-
-void writeAtomically(const std::filesystem::path& path, std::string_view contents)
-{
-    eacp::Files::writeFileAtomically(
-        FilePath {path},
-        eacp::Span {reinterpret_cast<const std::uint8_t*>(contents.data()),
-                    (int) contents.size()});
-}
-
 int entryCount(const std::filesystem::path& dir)
 {
-    auto count = 0;
+    auto options = eacp::Files::DirectoryOptions {};
+    options.includeHidden = true;
 
-    for (const auto& entry: std::filesystem::directory_iterator {dir})
-    {
-        (void) entry;
-        ++count;
-    }
-
-    return count;
+    return eacp::Files::listDirectory(FilePath {dir}, options).size();
 }
 } // namespace
 
 auto tAtomicCreatesFile = test("Files/atomicCreatesFile") = []
 {
-    auto dir = scratchDirectory("create");
+    auto dir = scratchDirectory("files-create");
     auto path = dir / "new.txt";
 
     writeAtomically(path, "hello");
 
-    check(read(path) == "hello");
+    check(readTestFile(path) == "hello");
 
     std::filesystem::remove_all(dir);
 };
 
 auto tAtomicReplacesWholeFile = test("Files/atomicReplacesWholeFile") = []
 {
-    auto dir = scratchDirectory("replace");
+    auto dir = scratchDirectory("files-replace");
     auto path = dir / "existing.txt";
 
-    write(path, "a much longer previous version of the file");
+    writeTestFile(path, "a much longer previous version of the file");
     writeAtomically(path, "short");
 
     // A truncating write that stopped early would leave the old tail behind.
-    check(read(path) == "short");
+    check(readTestFile(path) == "short");
 
     std::filesystem::remove_all(dir);
 };
 
 auto tAtomicLeavesNoTemporaries = test("Files/atomicLeavesNoTemporaries") = []
 {
-    auto dir = scratchDirectory("no-litter");
+    auto dir = scratchDirectory("files-no-litter");
     auto path = dir / "doc.txt";
 
     writeAtomically(path, "one");
@@ -104,7 +71,7 @@ auto tAtomicLeavesNoTemporaries = test("Files/atomicLeavesNoTemporaries") = []
     // The temporary is renamed onto the target rather than left beside it, so
     // repeated saves must not accumulate files in the directory.
     check(entryCount(dir) == 1);
-    check(read(path) == "three");
+    check(readTestFile(path) == "three");
 
     std::filesystem::remove_all(dir);
 };
@@ -112,22 +79,22 @@ auto tAtomicLeavesNoTemporaries = test("Files/atomicLeavesNoTemporaries") = []
 auto tAtomicCreatesParentDirectories =
     test("Files/atomicCreatesParentDirectories") = []
 {
-    auto dir = scratchDirectory("parents");
+    auto dir = scratchDirectory("files-parents");
     auto path = dir / "a" / "b" / "c.txt";
 
     writeAtomically(path, "nested");
 
-    check(read(path) == "nested");
+    check(readTestFile(path) == "nested");
 
     std::filesystem::remove_all(dir);
 };
 
 auto tAtomicWritesEmpty = test("Files/atomicWritesEmpty") = []
 {
-    auto dir = scratchDirectory("empty");
+    auto dir = scratchDirectory("files-empty");
     auto path = dir / "doc.txt";
 
-    write(path, "not empty yet");
+    writeTestFile(path, "not empty yet");
     writeAtomically(path, "");
 
     check(File {path}.exists());
@@ -139,7 +106,7 @@ auto tAtomicWritesEmpty = test("Files/atomicWritesEmpty") = []
 auto tAtomicThrowsOnUnwritableTarget =
     test("Files/atomicThrowsOnUnwritableTarget") = []
 {
-    auto dir = scratchDirectory("unwritable");
+    auto dir = scratchDirectory("files-unwritable");
 
     // The target is a directory, so the rename can never succeed.
     std::filesystem::create_directories(dir / "target");
@@ -165,10 +132,10 @@ auto tAtomicThrowsOnUnwritableTarget =
 
 auto tModificationTimeMoves = test("File/modificationTimeMoves") = []
 {
-    auto dir = scratchDirectory("mtime");
+    auto dir = scratchDirectory("files-mtime");
     auto path = dir / "doc.txt";
 
-    write(path, "first");
+    writeTestFile(path, "first");
     const auto first = File {path}.modificationTime();
 
     check(first != 0);
@@ -187,9 +154,28 @@ auto tModificationTimeMoves = test("File/modificationTimeMoves") = []
 
 auto tModificationTimeMissing = test("File/modificationTimeMissing") = []
 {
-    auto dir = scratchDirectory("mtime-missing");
+    auto dir = scratchDirectory("files-mtime-missing");
 
     check(File {dir / "nothing-here.txt"}.modificationTime() == 0);
+
+    std::filesystem::remove_all(dir);
+};
+
+auto tCreateAndRemoveDirectories = test("Files/createAndRemoveDirectories") = []
+{
+    auto dir = scratchDirectory("files-tree");
+    auto nested = FilePath {dir / "a" / "b" / "c"};
+
+    check(eacp::Files::createDirectories(nested));
+    check(eacp::Files::createDirectories(nested));
+    check(File {nested}.exists());
+
+    writeTestFile(dir / "a" / "b" / "file.txt", "contents");
+
+    auto top = FilePath {dir / "a"};
+    check(eacp::Files::removeAll(top));
+    check(!File {top}.exists());
+    check(eacp::Files::removeAll(top));
 
     std::filesystem::remove_all(dir);
 };
@@ -204,16 +190,16 @@ auto tModificationTimeMissing = test("File/modificationTimeMissing") = []
 auto tReadAllocatesAboutTheFileSize =
     test("Files/readAllocatesAboutTheFileSize") = []
 {
-    const auto dir = scratchDirectory("read-cost");
+    const auto dir = scratchDirectory("files-read-cost");
     const auto path = dir / "big.txt";
 
     // Large enough that a doubling buffer reallocates many times, so the
     // difference is structural rather than a fixed overhead.
     const auto size = 2 * 1024 * 1024;
-    write(path, std::string((std::size_t) size, 'x'));
+    writeTestFile(path, std::string((std::size_t) size, 'x'));
 
     auto counter = AllocationCount {};
-    const auto contents = read(path);
+    const auto contents = readTestFile(path);
     const auto bytes = counter.bytes();
 
     check((int) contents.size() == size);
@@ -222,43 +208,57 @@ auto tReadAllocatesAboutTheFileSize =
 
 auto tReadsAnEmptyFile = test("Files/readsAnEmptyFile") = []
 {
-    const auto dir = scratchDirectory("read-empty");
+    const auto dir = scratchDirectory("files-read-empty");
     const auto path = dir / "empty.txt";
 
-    write(path, "");
+    writeTestFile(path, "");
 
-    check(read(path).empty());
+    check(readTestFile(path).empty());
 };
 
 auto tReadsAMissingFileAsEmpty = test("Files/readsAMissingFileAsEmpty") = []
 {
-    const auto dir = scratchDirectory("read-missing");
+    const auto dir = scratchDirectory("files-read-missing");
 
-    check(read(dir / "does-not-exist.txt").empty());
+    check(readTestFile(dir / "does-not-exist.txt").empty());
 };
 
 auto tReadsWithoutATrailingNewline =
     test("Files/readsAFileWithNoTrailingNewline") = []
 {
-    const auto dir = scratchDirectory("read-no-newline");
+    const auto dir = scratchDirectory("files-read-no-newline");
     const auto path = dir / "text.txt";
 
-    write(path, "one\ntwo");
+    writeTestFile(path, "one\ntwo");
 
-    check(read(path) == "one\ntwo");
+    check(readTestFile(path) == "one\ntwo");
 };
 
 // A file is a length and some bytes, not a C string.
 auto tReadsEmbeddedNulBytes = test("Files/readsEmbeddedNulBytes") = []
 {
-    const auto dir = scratchDirectory("read-nuls");
+    const auto dir = scratchDirectory("files-read-nuls");
     const auto path = dir / "binary.bin";
 
     const auto contents = std::string {"before\0after\0\0end", 17};
-    write(path, contents);
+    writeTestFile(path, contents);
 
-    check(read(path) == contents);
-    check(read(path).size() == 17);
+    check(readTestFile(path) == contents);
+    check(readTestFile(path).size() == 17);
+};
+
+// Text mode on Windows folds CRLF and stops at 0x1A, so a binary file came back
+// short; the read is byte-exact on every platform.
+auto tReadsBytesVerbatim = test("Files/readsBytesVerbatim") = []
+{
+    const auto dir = scratchDirectory("files-read-verbatim");
+    const auto path = dir / "data.bin";
+
+    const auto contents = std::string {"a\r\nb\032c\r\n", 7};
+    writeTestFile(path, contents);
+
+    check(readTestFile(path) == contents);
+    check(readTestFile(path).size() == 7);
 };
 
 // --- resources beside the executable ----------------------------------------
@@ -299,4 +299,222 @@ auto tResourcesDirectoryHoldsTheResource =
     check(eacp::Files::readFile(joined) == markerContents);
     check(std::filesystem::equivalent(eacp::toStdPath(joined),
                                       eacp::toStdPath(found)));
+};
+
+namespace
+{
+using eacp::Files::DirectoryEntry;
+using eacp::Files::DirectoryOptions;
+using eacp::Files::EntryKind;
+using eacp::Files::Visit;
+
+std::filesystem::path listingTree(const std::string& name)
+{
+    auto dir = scratchDirectory("files-" + name);
+
+    writeTestFile(dir / "c.txt", "c");
+    writeTestFile(dir / "a.txt", "a");
+    std::filesystem::create_directories(dir / "b" / "inner");
+    writeTestFile(dir / "b" / "x.txt", "x");
+    writeTestFile(dir / "b" / "inner" / "y.txt", "y");
+    writeTestFile(dir / ".hidden", "h");
+    std::filesystem::create_directories(dir / ".config");
+    writeTestFile(dir / ".config" / "z.txt", "z");
+
+    return dir;
+}
+
+DirectoryOptions recursive()
+{
+    auto options = DirectoryOptions {};
+    options.recursive = true;
+    return options;
+}
+} // namespace
+
+auto tListsInNameOrder = test("Files/listsADirectoryInNameOrder") = []
+{
+    auto dir = listingTree("list-order");
+
+    auto entries = eacp::Files::listDirectory(FilePath {dir});
+
+    check(relativeNames(dir, entries)
+          == std::vector<std::string> {"a.txt", "b", "c.txt"});
+    check(entries[0].kind == EntryKind::file);
+    check(entries[1].kind == EntryKind::directory);
+    check(entries[0].depth == 0);
+    check(!entries[0].isHidden);
+    check(entries[0].file().size() == 1);
+
+    std::filesystem::remove_all(dir);
+};
+
+auto tListsRecursively =
+    test("Files/listsRecursivelyWithContentsAfterTheirDirectory") = []
+{
+    auto dir = listingTree("list-recursive");
+
+    auto entries = eacp::Files::listDirectory(FilePath {dir}, recursive());
+
+    check(relativeNames(dir, entries)
+          == std::vector<std::string> {
+              "a.txt", "b", "b/inner", "b/inner/y.txt", "b/x.txt", "c.txt"});
+    check(entries[2].depth == 1);
+    check(entries[3].depth == 2);
+
+    std::filesystem::remove_all(dir);
+};
+
+auto tHidesDotfiles = test("Files/hidesDotEntriesUnlessAsked") = []
+{
+    auto dir = listingTree("list-hidden");
+
+    auto options = recursive();
+    options.includeHidden = true;
+    auto all = eacp::Files::listDirectory(FilePath {dir}, options);
+    auto names = relativeNames(dir, all);
+
+    check(names.front() == ".config");
+    check(names[1] == ".config/z.txt");
+    check(names[2] == ".hidden");
+    check(all[0].isHidden);
+    check(all[2].isHidden);
+    check(!all[1].isHidden);
+
+    auto visible =
+        relativeNames(dir, eacp::Files::listDirectory(FilePath {dir}, recursive()));
+
+    check(std::find(visible.begin(), visible.end(), ".config/z.txt")
+          == visible.end());
+    check(std::find(visible.begin(), visible.end(), ".hidden") == visible.end());
+
+    std::filesystem::remove_all(dir);
+};
+
+auto tSkipChildren = test("Files/skipChildrenPrunesASubtree") = []
+{
+    auto dir = listingTree("list-prune");
+    auto seen = std::vector<std::string> {};
+
+    auto completed = eacp::Files::forEachEntry(
+        FilePath {dir},
+        recursive(),
+        [&](const DirectoryEntry& entry)
+        {
+            auto name =
+                eacp::toStdPath(entry.path).lexically_relative(dir).generic_string();
+            seen.push_back(name);
+
+            return name == "b" ? Visit::skipChildren : Visit::next;
+        });
+
+    check(completed);
+    check(seen == std::vector<std::string> {"a.txt", "b", "c.txt"});
+
+    std::filesystem::remove_all(dir);
+};
+
+auto tStop = test("Files/stopEndsTheWalk") = []
+{
+    auto dir = listingTree("list-stop");
+    auto visits = 0;
+
+    eacp::Files::forEachEntry(FilePath {dir},
+                              recursive(),
+                              [&](const DirectoryEntry&)
+                              {
+                                  ++visits;
+                                  return Visit::stop;
+                              });
+
+    check(visits == 1);
+
+    std::filesystem::remove_all(dir);
+};
+
+auto tListFiles = test("Files/listFilesIsRegularFilesOnly") = []
+{
+    auto dir = listingTree("list-files");
+
+    auto files = eacp::Files::listFiles(FilePath {dir}, recursive());
+    auto names = std::vector<std::string> {};
+
+    for (const auto& file: files)
+        names.push_back(
+            eacp::toStdPath(file).lexically_relative(dir).generic_string());
+
+    check(
+        names
+        == std::vector<std::string> {"a.txt", "b/inner/y.txt", "b/x.txt", "c.txt"});
+
+    std::filesystem::remove_all(dir);
+};
+
+auto tMissingDirectory =
+    test("Files/missingDirectoryReachesOnErrorAndReturnsFalse") = []
+{
+    auto dir = scratchDirectory("files-list-missing");
+    auto missing = FilePath {dir / "nowhere"};
+
+    auto options = DirectoryOptions {};
+    auto reported = std::vector<eacp::Files::TraversalError> {};
+
+    options.onError = [&](const eacp::Files::TraversalError& error)
+    {
+        reported.push_back(error);
+        return Visit::next;
+    };
+
+    auto visits = 0;
+
+    auto completed = eacp::Files::forEachEntry(missing,
+                                               options,
+                                               [&](const DirectoryEntry&)
+                                               {
+                                                   ++visits;
+                                                   return Visit::next;
+                                               });
+
+    check(!completed);
+    check(visits == 0);
+    check(reported.size() == 1);
+    check(reported.front().path == missing);
+    check(reported.front().message.starts_with("cannot list"));
+    check(eacp::Files::listDirectory(missing).size() == 0);
+
+    std::filesystem::remove_all(dir);
+};
+
+auto tDeleteWhileVisiting = test("Files/aVisitorMayDeleteWhatItIsShown") = []
+{
+    auto dir = listingTree("list-delete");
+    auto visits = 0;
+
+    eacp::Files::forEachEntry(FilePath {dir},
+                              recursive(),
+                              [&](const DirectoryEntry& entry)
+                              {
+                                  ++visits;
+
+                                  if (entry.kind == EntryKind::file)
+                                      eacp::Files::removeAll(entry.path);
+
+                                  return Visit::next;
+                              });
+
+    check(visits == 6);
+    check(eacp::Files::listFiles(FilePath {dir}, recursive()).size() == 0);
+
+    std::filesystem::remove_all(dir);
+};
+
+auto tWriteFileTakesText = test("Files/writeFileTakesTextAndMakesParents") = []
+{
+    const auto directory = eacp::TemporaryFile {};
+    const auto path = directory.path() / "nested" / "report.json";
+    eacp::Files::writeFile(path, std::string_view {"{\"id\":\"a\"}\n\0x", 13});
+    check(eacp::Files::readFile(path) == std::string {"{\"id\":\"a\"}\n\0x", 13});
+
+    eacp::Files::writeFile(path, std::string {"short"});
+    check(eacp::Files::readFile(path) == "short");
 };

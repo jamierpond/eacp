@@ -1,8 +1,8 @@
 #pragma once
 
 #include "../Common.h"
+#include "FramePacer.h"
 
-#include <atomic>
 #include <memory>
 
 namespace eacp::Threads
@@ -20,7 +20,9 @@ struct FrameTime
 
 // Fires a callback on the main thread once per display refresh, synchronized
 // with the platform compositor's vsync (CVDisplayLink / CADisplayLink on
-// Apple platforms, the DWM compositor clock on Windows).
+// Apple platforms, the DWM compositor clock on Windows). On macOS a link made
+// under EACP_HEADLESS, or while no display is active, ticks from a 60 Hz timer
+// instead, since a CVDisplayLink over no display never fires.
 //
 // Keep the callback light (advance state, invalidate); a handler that takes
 // as long as a refresh interval keeps the event queue permanently non-empty,
@@ -53,17 +55,12 @@ public:
 
 private:
     // Shared with the wrapper rateLimited() builds, which runs on the main
-    // thread; the atomics only make setMaxFps safe to call while a tick is
-    // in flight.
-    struct RateLimit
-    {
-        std::atomic<int> fps {0};
-        std::atomic<double> minInterval {0.0};
-    };
+    // thread; the pacer's cap is atomic, so setMaxFps is safe to call while a
+    // tick is in flight.
+    using RateLimit = FramePacer;
 
     // Wraps a tick callback in the divider that skips ticks until `limit`'s
-    // interval has accumulated (the pacing state lives inside the returned
-    // callback, exactly like timedTick's).
+    // interval has accumulated, measured between the ticks themselves.
     static Callback rateLimited(const std::shared_ptr<RateLimit>& limit,
                                 const Callback& tick);
 

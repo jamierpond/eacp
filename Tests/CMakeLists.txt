@@ -2,14 +2,34 @@ set(CMAKE_FOLDER Tests)
 
 find_package(NanoTest REQUIRED)
 
+set(NANO_TEST_GROUP_BY PREFIX)
+set(CMAKE_UNITY_BUILD ${EACP_UNITY_BUILD_TESTS})
+
 add_subdirectory(Core)
-add_subdirectory(SIMD)
 
 if (APPLE)
     add_subdirectory(ObjC)
 endif ()
 
+# Configure-time checks of the Apple setup; they need Xcode, not a target.
+if (CMAKE_HOST_APPLE)
+    add_subdirectory(AppleSetup)
+endif ()
+
+add_subdirectory(PrecompiledShaders)
+
 add_subdirectory(Network)
+
+if (TARGET eacp-export-list)
+    add_subdirectory(ExportList)
+endif ()
+
+# Windows dev mode through eacp_add_hot_reload itself; macOS and Linux are
+# covered by the lower layers' suites and the in-tree examples.
+if (WIN32)
+    add_subdirectory(HotReload)
+endif ()
+
 add_subdirectory(Spirv)
 
 if (EACP_HAS_DRAW)
@@ -20,6 +40,13 @@ endif ()
 # directory returns before the device suites unless EACP_HAS_GPU.
 if (NOT IOS)
     add_subdirectory(GPU)
+    add_subdirectory(CpuCompute)
+endif ()
+
+# Always added: the graph and MIL writer tests are bytes in and bytes out, and
+# the directory returns before the Core ML suite unless EACP_HAS_COREML.
+if (NOT IOS)
+    add_subdirectory(ML)
 endif ()
 
 if (EACP_HAS_GPU AND NOT IOS)
@@ -41,7 +68,9 @@ if (EACP_HAS_CAPTURE AND NOT IOS)
     # The video playback stack above the Decoder interface — frame queueing,
     # playhead-to-frame selection, the clock — is portable C++, so these run
     # against a synthetic decoder with no media file and no codec involved.
-    add_subdirectory(Video)
+    if (NOT ANDROID)
+        add_subdirectory(Video)
+    endif ()
 endif ()
 
 # Codegen tests exercise eacp's WebView events/hooks format registrations,
@@ -54,3 +83,14 @@ endif ()
 # Always added: ScriptHostTests needs no web runtime and no graphics. The
 # directory returns after it unless EACP_HAS_WEBVIEW.
 add_subdirectory(WebView)
+
+# Every test binary that can compile a shader treats a compiler warning as an
+# error, which fails the case that compiled it (Lib/eacp/GPU/Test).
+foreach (test_target IN ITEMS
+        GPUCodegenTests GPUTests GPUWidgetsTests GPUWidgetsValidationTests
+        TextTests NoCompositionTests UITests SVGTests SVGImageTests
+        CameraTests VideoTests MLTests WebViewTests WebViewPresentTests)
+    if (TARGET ${test_target})
+        eacp_shader_warnings_as_errors(${test_target})
+    endif ()
+endforeach ()

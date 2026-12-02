@@ -11,11 +11,12 @@
 #include <Miro/Json.h>
 #include <Miro/Reflect.h>
 
+#include <eacp/Core/Threads/Thread.h>
 #include <eacp/Core/Threads/Timer.h>
 
+#include <atomic>
 #include <filesystem>
 #include <stdexcept>
-#include <thread>
 
 namespace eacp
 {
@@ -101,25 +102,12 @@ void writeSidecar(const FilePath& target, const Sidecar& sidecar)
     Files::writeFileAtomically(sidecarPathFor(target), bytes);
 }
 
-void removeQuietly(const FilePath& path)
-{
-    auto ignored = std::error_code {};
-    std::filesystem::remove_all(toStdPath(path), ignored);
-}
-
 bool renameOver(const FilePath& from, const FilePath& to)
 {
-    removeQuietly(to);
+    Files::removeAll(to);
 
     auto error = std::error_code {};
     std::filesystem::rename(toStdPath(from), toStdPath(to), error);
-    return !error;
-}
-
-bool createDirectory(const FilePath& directory)
-{
-    auto error = std::error_code {};
-    std::filesystem::create_directories(toStdPath(directory), error);
     return !error;
 }
 } // namespace
@@ -177,8 +165,8 @@ FilePath extractingPath(const FetchPlan& plan)
 
 void discardLeftovers(const FetchPlan& plan)
 {
-    removeQuietly(partialPath(plan));
-    removeQuietly(extractingPath(plan));
+    Files::removeAll(partialPath(plan));
+    Files::removeAll(extractingPath(plan));
 }
 
 std::string describeFailure(const HTTP::Response& response)
@@ -220,10 +208,10 @@ bool install(const FetchPlan& plan, const HTTP::Response& response)
     {
         auto reader = Zip::Reader {partial};
         auto extracting = extractingPath(plan);
-        removeQuietly(extracting);
+        Files::removeAll(extracting);
 
         auto extracted = reader.isValid() && reader.extractAll(extracting);
-        removeQuietly(partial);
+        Files::removeAll(partial);
 
         if (!extracted || !renameOver(extracting, plan.target))
             return false;
@@ -269,7 +257,7 @@ OnlineResource::Result
         return result;
     }
 
-    if (!createDirectory(plan.directory))
+    if (!Files::createDirectories(plan.directory))
     {
         result.error = "Could not create " + plan.directory.str();
         return result;
@@ -318,6 +306,16 @@ OnlineResource::Result
 }
 } // namespace
 
+const FilePath* OnlineResource::Result::operator->() const
+{
+    return &path;
+}
+
+const FilePath& OnlineResource::Result::operator*() const
+{
+    return path;
+}
+
 FilePath OnlineResource::defaultDirectory()
 {
     return OnlineResources::get().getDirectory();
@@ -348,6 +346,16 @@ OnlineResource::~OnlineResource()
     job->abandoned = true;
     job->transfer.cancel = true;
     job->promise.abandon();
+}
+
+const OnlineResource::Info& OnlineResource::info() const
+{
+    return resource;
+}
+
+const FilePath& OnlineResource::directory() const
+{
+    return folder;
 }
 
 FilePath OnlineResource::path() const
@@ -393,8 +401,8 @@ bool OnlineResource::remove()
         return false;
 
     auto target = path();
-    removeQuietly(target);
-    removeQuietly(sidecarPathFor(target));
+    Files::removeAll(target);
+    Files::removeAll(sidecarPathFor(target));
     OnlineResources::get().reportRemoved(target);
     return true;
 }
@@ -456,23 +464,23 @@ Threads::Async<OnlineResource::Result> OnlineResource::start()
 
     // The registry hears the outcome even when the object is gone: the
     // file landed, or did not, whoever was waiting for it.
-    std::thread {
-        [current, plan = std::move(plan)]
+    Threads::launch(
+        [current, spec = std::move(plan)]
         {
-            auto result = performFetch(plan, current->transfer, current->stage);
+            auto result = performFetch(spec, current->transfer, current->stage);
             current->stage = Progress::Stage::done;
 
             Threads::callAsync(
-                [current, target = plan.target, result = std::move(result)]() mutable
+                [current, target = spec.target, output = std::move(result)]() mutable
                 {
                     current->running = false;
-                    OnlineResources::get().reportFinished(target, result);
+                    OnlineResources::get().reportFinished(target, output);
 
                     if (!current->abandoned)
-                        current->promise.resolve(std::move(result));
+                        current->promise.resolve(std::move(output));
                 });
-        }}
-        .detach();
+        },
+        {.name = "Resource Fetch", .joinAtShutdown = false});
 
     return current->promise.get();
 }

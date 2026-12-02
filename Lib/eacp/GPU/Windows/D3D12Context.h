@@ -1,16 +1,20 @@
 #pragma once
 
+#include <eacp/Core/Threads/Mutex.h>
 #include <eacp/Core/Threads/Timer.h>
 #include <eacp/Core/Utils/Containers.h>
-#include <eacp/Core/Utils/WinInclude.h>
+#include <eacp/Core/Utils/ReleasableShared.h>
+#include <eacp/Core/Utils/UniqueHandle-Windows.h>
 
 #include <d3d12.h>
 #include <dxgi1_4.h>
 
 #include <winrt/base.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 
@@ -71,13 +75,7 @@ struct CommandContext
     // Ready to be filled from the start again. Only sound once the recording's
     // fence has passed, which is the same condition that lets the allocator be
     // reset -- the GPU has read everything these chunks carried.
-    void rewindUploads()
-    {
-        for (auto& chunk: uploads)
-            chunk.used = 0;
-
-        uploadCursor = 0;
-    }
+    void rewindUploads();
 
     winrt::com_ptr<ID3D12CommandAllocator> allocator;
     winrt::com_ptr<ID3D12GraphicsCommandList> list;
@@ -151,13 +149,27 @@ struct DriverQuirks
     // the device. A region read copies the whole subresource and crops on the
     // CPU instead; see Texture::read.
     bool noBoxedTextureCopy = false;
+
+    // A sampler descriptor table resolves to descriptor 0 of the bound heap
+    // whatever its offset (the Windows-on-Arm bug in SAMPLERS.md). The root
+    // signatures then declare a fixed static sampler at each per-bind sampler
+    // register instead of a table, and Device::supportsPerBindSamplers is false.
+    // Found by adapter rather than by trial, unlike the two above; see
+    // detectsSamplerTableBug.
+    bool samplerTablesIgnoreOffset = false;
 };
+
+// Intel's driver for these chips, Haswell's HD Graphics 4600 among them, creates
+// a Direct3D 12 device and then loses it seconds later (Intel article 000057520).
+bool isIntelAdapterWhoseDirect3D12LosesItsDevice(UINT vendorId, UINT deviceId);
 
 // The process-wide half. Created on first use by getD3D12Shared().
 class D3D12Shared
 {
 public:
-    D3D12Shared();
+    // Numbered on from the instance released before it, if any, so a context
+    // still holding that one's queue renews instead of reusing it.
+    explicit D3D12Shared(std::uint64_t firstGeneration);
 
     bool isValid() const { return device != nullptr; }
 
@@ -189,6 +201,13 @@ public:
 
     const DepthResolveShader& getDepthResolveShader(bool withStencil);
 
+    // The box-filter kernels Frame::generateMipmaps dispatches, one level from
+    // the one above it through two UAVs of one resource: kind 0 a 2D texture
+    // (RWTexture2D), 1 any arrayed kind, cubes included (RWTexture2DArray, a
+    // dispatch layer per slice), 2 a volume (RWTexture3D). Against the shared
+    // compute root signature, at texture slots 0 and 1; built on first use.
+    ID3D12PipelineState* getMipShader(int kind);
+
     ID3D12RootSignature* getRenderRootSignature() const
     {
         return renderRootSignature.get();
@@ -206,11 +225,22 @@ public:
     // rather than per context, beside the root signatures it is built like.
     ID3D12CommandSignature* getDispatchSignature();
 
+    // The draw siblings, one per argument type and record stride, since a
+    // signature fixes its ByteStride. Null root signature for the same reason.
+    ID3D12CommandSignature* getDrawSignature(bool indexed, UINT stride);
+
     // Bumped every time the device is rebuilt. A context whose own copy is
     // behind this is holding a queue, heaps and pools that belong to a device
     // that no longer exists, and renews them the next time its owning thread
     // asks it for anything. See D3D12Context::renewIfDeviceRecreated.
     std::uint64_t getGeneration() const { return generation; }
+
+    // The device and the render root signature, each with a reference of its
+    // own, read under the lock recreateAfterDeviceLoss replaces them under: for
+    // a thread other than the one driving recovery, such as a ShaderWarmUp's
+    // worker, which the raw getters above would race.
+    winrt::com_ptr<ID3D12Device> deviceReference() const;
+    winrt::com_ptr<ID3D12RootSignature> renderRootSignatureReference() const;
 
     // Drops the device and both root signatures and builds them again after
     // device removal. Resources created on the old device (app buffers,
@@ -230,12 +260,22 @@ private:
     winrt::com_ptr<ID3D12RootSignature> renderRootSignature;
     winrt::com_ptr<ID3D12RootSignature> computeRootSignature;
     winrt::com_ptr<ID3D12CommandSignature> dispatchSignature;
+    std::map<std::pair<bool, UINT>, winrt::com_ptr<ID3D12CommandSignature>>
+        drawSignatures;
     DepthResolveShader depthResolveShaders[2];
+    winrt::com_ptr<ID3D12PipelineState> mipShaders[3];
 
     std::uint64_t generation = 1;
+    mutable Threads::Mutex referenceLock;
 };
 
 D3D12Shared& getD3D12Shared();
+
+// The process-wide Device's context and then D3D12Shared, each built again on
+// its next use. Graphics::releaseSharedDevices reaches it through a listener
+// getD3D12Shared() registers. Main thread, with nothing left using either.
+void releaseSharedGPUDevice();
+void releaseD3D12Shared();
 
 class D3D12Context
 {
@@ -272,6 +312,11 @@ public:
         return getD3D12Shared().getDispatchSignature();
     }
 
+    ID3D12CommandSignature* getDrawSignature(bool indexed, UINT stride)
+    {
+        return getD3D12Shared().getDrawSignature(indexed, stride);
+    }
+
     ID3D12DescriptorHeap* getTextureHeap() const
     {
         return textureDescriptors.heap.get();
@@ -300,6 +345,14 @@ public:
     {
         return nullSampler.gpu;
     }
+
+    // Where a root CBV, SRV or UAV points when nothing was bound to its slot.
+    // The Parallels host command parser rejects a dispatch with any root
+    // descriptor unset (or set to 0), even one the shader never reads. Two
+    // zero-filled buffers, created on first use: the write one takes UAVs only,
+    // so a kernel writing an unbound output never touches what another reads.
+    D3D12_GPU_VIRTUAL_ADDRESS getUnboundReadBufferAddress();
+    D3D12_GPU_VIRTUAL_ADDRESS getUnboundWriteBufferAddress();
 
     // An open command list ready for recording. Owned by the caller until it
     // is handed back through submit() or discard().
@@ -509,6 +562,7 @@ private:
                                                 UINT capacity);
     DescriptorSlot allocateFrom(DescriptorAllocator& allocator);
     void freeFrom(DescriptorAllocator& allocator, const DescriptorSlot& slot);
+    void returnRetiredDescriptors();
     std::uint64_t signal();
 
     // A chunk of this recording's upload arena with room for `bytes`, adding one
@@ -537,12 +591,12 @@ private:
 
     // The pool logic both acquireStagingBuffer and acquireReadbackBuffer are:
     // reuse a free slot that already fits, else grow one, else add one.
-    ID3D12Resource* acquirePooled(Vector<StagingBuffer>& pool,
+    ID3D12Resource* acquirePooled(Vector<StagingBuffer>& poolToUse,
                                   Vector<int>& taken,
                                   std::size_t bytes,
                                   D3D12_HEAP_TYPE heapType);
 
-    void returnPooled(Vector<StagingBuffer>& pool,
+    void returnPooled(Vector<StagingBuffer>& poolToUse,
                       Vector<int>& taken,
                       std::uint64_t freeAt);
 
@@ -569,7 +623,7 @@ private:
 
     winrt::com_ptr<ID3D12CommandQueue> queue;
     winrt::com_ptr<ID3D12Fence> fence;
-    HANDLE fenceEvent = nullptr;
+    Windows::UniqueHandle fenceEvent;
     std::uint64_t nextFenceValue = 1;
     std::uint64_t lastSubmittedValue = 0;
     std::uint64_t recordingCounter = 0;
@@ -589,6 +643,9 @@ private:
     DescriptorSlot nullTextureUAV;
     DescriptorSlot nullSampler;
 
+    winrt::com_ptr<ID3D12Resource> unboundReadBuffer;
+    winrt::com_ptr<ID3D12Resource> unboundWriteBuffer;
+
     OwnedVector<CommandContext> pool;
     Vector<CommandContext*> available;
     CommandContext* openRecording = nullptr;
@@ -604,6 +661,21 @@ private:
     };
 
     Vector<Retired> retired;
+
+    // A shader-visible descriptor slot whose texture or sampler is gone. A list
+    // reads the heap when it executes, not when it was recorded, so a slot
+    // handed straight back out would get the next view written over the one a
+    // draw of the open recording names. Returned to its free list on the same
+    // terms as Retired.
+    struct RetiredDescriptor
+    {
+        DescriptorAllocator* allocator = nullptr;
+        UINT index = 0;
+        std::uint64_t fenceValue = 0;
+        bool stamped = false;
+    };
+
+    Vector<RetiredDescriptor> retiredDescriptors;
 
     // A default-heap buffer offered back for reuse. `stamped` and `fenceValue`
     // work exactly as Retired's do -- the resource cannot be handed out again

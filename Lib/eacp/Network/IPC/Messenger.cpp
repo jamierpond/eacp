@@ -1,17 +1,22 @@
 #include "Messenger.h"
 
+#include <eacp/Core/Threads/EventLoop.h>
+#include <eacp/Core/Threads/Mutex.h>
+#include <eacp/Core/Threads/Thread.h>
+
+#include <atomic>
 #include <cstdint>
-#include <mutex>
-#include <thread>
 
 namespace eacp::IPC
 {
 namespace
 {
-// The slices are what keep every blocking wait interruptible: a worker
-// checks its stop flag between slices, so no teardown waits longer than
-// one of these.
-constexpr auto dialSlice = Time::MS {200};
+// A dial retries this often while nobody serves the name; the wait between
+// attempts ends the moment the Messenger is destroyed.
+constexpr auto dialRetry = Time::MS {25};
+
+// The destructor interrupts the acceptor, so this only bounds a wake-up a
+// platform loses.
 constexpr auto acceptSlice = Time::MS {200};
 constexpr auto interruptRetry = Time::MS {5};
 
@@ -106,12 +111,32 @@ struct Messenger::Impl
     std::string name;
     Time::MS timeout {};
 
-    std::mutex mutex;
+    Threads::Mutex mutex;
     std::optional<Channel> channel;
 
     std::atomic<bool> stop = false;
     std::atomic<bool> workerDone = false;
-    std::thread worker;
+    Threads::Thread worker {{.name = "IPC Messenger"}};
+
+    Threads::Mutex stopMutex;
+    Threads::ConditionVariable stopSignal;
+
+    void requestStop()
+    {
+        {
+            auto guard = Threads::ScopedLock {stopMutex};
+            stop = true;
+        }
+
+        stopSignal.notifyAll();
+    }
+
+    void waitBeforeRetrying(Time::MS interval)
+    {
+        auto guard = Threads::ScopedLock {stopMutex};
+        auto stopped = [this] { return stop.load(); };
+        stopSignal.waitFor(guard, interval, stopped);
+    }
 };
 
 Messenger::Messenger(std::string_view name, Time::MS timeout)
@@ -130,15 +155,15 @@ Messenger::Messenger(Channel connectedChannel)
 
 Messenger::~Messenger()
 {
-    impl->stop = true;
+    impl->requestStop();
 
     // Interrupt until the reader acknowledges: on POSIX the first pass
     // wakes it for good; on Windows a cancel only reaches a read already
     // in flight, so keep knocking (see Channel::interrupt).
-    while (impl->worker.joinable() && !impl->workerDone)
+    while (impl->worker.isJoinable() && !impl->workerDone)
     {
         {
-            auto guard = std::lock_guard {impl->mutex};
+            auto guard = Threads::ScopedLock {impl->mutex};
 
             if (impl->channel)
                 impl->channel->interrupt();
@@ -147,13 +172,12 @@ Messenger::~Messenger()
         Time::sleep(interruptRetry);
     }
 
-    if (impl->worker.joinable())
-        impl->worker.join();
+    impl->worker.join();
 }
 
 void Messenger::begin()
 {
-    impl->worker = std::thread([this] { work(); });
+    impl->worker.start([this] { work(); });
 }
 
 bool Messenger::finished() const
@@ -163,7 +187,7 @@ bool Messenger::finished() const
 
 bool Messenger::isConnected() const
 {
-    auto guard = std::lock_guard {impl->mutex};
+    auto guard = Threads::ScopedLock {impl->mutex};
     return impl->channel && impl->channel->isOpen();
 }
 
@@ -172,7 +196,7 @@ void Messenger::send(const std::string& message)
     if (message.size() > (std::size_t) maxMessageSize)
         throw Error("message is too large to frame");
 
-    auto guard = std::lock_guard {impl->mutex};
+    auto guard = Threads::ScopedLock {impl->mutex};
 
     if (!impl->channel || !impl->channel->isOpen())
         return;
@@ -217,14 +241,11 @@ bool Messenger::dial()
 
     while (!impl->stop)
     {
-        auto remaining = deadline.remaining();
-
         try
         {
-            auto opened = Channel::connect(
-                impl->name, remaining < dialSlice ? remaining : dialSlice);
+            auto opened = Channel::connect(impl->name, Time::MS {0});
 
-            auto guard = std::lock_guard {impl->mutex};
+            auto guard = Threads::ScopedLock {impl->mutex};
             impl->channel.emplace(std::move(opened));
             return true;
         }
@@ -233,6 +254,9 @@ bool Messenger::dial()
             if (deadline.expired())
                 return false;
         }
+
+        auto remaining = deadline.remaining();
+        impl->waitBeforeRetrying(remaining < dialRetry ? remaining : dialRetry);
     }
 
     return false;
@@ -268,7 +292,7 @@ void Messenger::readUntilGone()
         return;
 
     {
-        auto guard = std::lock_guard {impl->mutex};
+        auto guard = Threads::ScopedLock {impl->mutex};
         impl->channel.reset();
     }
 
@@ -278,10 +302,10 @@ void Messenger::readUntilGone()
 void Messenger::notifyMain(Callback callback)
 {
     Threads::callAsync(
-        [impl = this->impl, callback = std::move(callback)]
+        [sharedImpl = this->impl, onMain = std::move(callback)]
         {
-            if (!impl->stop)
-                callback();
+            if (!sharedImpl->stop)
+                onMain();
         });
 }
 
@@ -294,7 +318,7 @@ struct MessageServer::Impl
     Vector<OwningPointer<Messenger>> ending;
 
     std::atomic<bool> stop = false;
-    std::thread acceptor;
+    Threads::Thread acceptor {{.name = "IPC Acceptor"}};
 
     // A session queues its onDisconnected before it reports finished, and
     // ~Messenger drops an undelivered one - so the reap waits behind it.
@@ -319,15 +343,15 @@ MessageServer::MessageServer(std::string_view name)
     : impl(std::make_shared<Impl>())
 {
     impl->server.emplace(name);
-    impl->acceptor = std::thread([this] { acceptLoop(); });
+    impl->acceptor.start([this] { acceptLoop(); });
 }
 
 MessageServer::~MessageServer()
 {
     impl->stop = true;
+    impl->server->interrupt();
 
-    if (impl->acceptor.joinable())
-        impl->acceptor.join();
+    impl->acceptor.join();
 
     // The sessions die here, on the main thread, not whenever the last
     // queued delivery lets go of impl: each Messenger destructor is what

@@ -2,6 +2,7 @@
 
 #include "../Common.h"
 
+#include "../Shader/PipelineConstants.h"
 #include "../Shader/ShaderSource.h"
 
 namespace eacp::GPU
@@ -18,11 +19,18 @@ class ComputePipeline
 public:
     ComputePipeline(Device& device, const ShaderLibrary& library);
 
+    // The library's kernel specialised with `constants`, its pipeline-
+    // overridable constants (PipelineConstants.h); the ones left out take the
+    // shader's defaults. A library with none ignores them.
+    ComputePipeline(Device& device,
+                    const ShaderLibrary& library,
+                    const PipelineConstants& constants);
+
     bool isValid() const;
 
     // The group the kernel was compiled for, which is the group the pass
     // dispatches it in. Unset for a hand-written source that named none.
-    ThreadGroupShape threadGroupShape() const { return groupShape; }
+    constexpr ThreadGroupShape threadGroupShape() const { return groupShape; }
 
     // How many threads this pipeline's SIMD groups really hold on this device -
     // Metal's threadExecutionWidth, which is a property of the compiled kernel

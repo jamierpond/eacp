@@ -1,6 +1,6 @@
 #include "Common.h"
 
-#include <thread>
+#include <eacp/Core/Threads/Thread.h>
 
 using namespace nano;
 using namespace eacp;
@@ -23,6 +23,8 @@ using namespace eacp::GPU;
 // there cannot be one here: the rule is an assert, and an assert that fires
 // aborts the run rather than failing a test.
 
+namespace MultiDeviceTests
+{
 namespace
 {
 struct ScaleKernel final : ComputeProgram
@@ -99,7 +101,7 @@ auto tDevicesHaveTheirOwnQueue = test("GPU/devicesHaveTheirOwnQueue") = []
 
     check(worker.nativeQueue() != nullptr);
 
-    if constexpr (!Platform::isLinux())
+    if constexpr (!Platform::isLinuxFamily())
         check(worker.nativeQueue() != Device::shared().nativeQueue());
 
     // The underlying GPU is deliberately the same one: an MTLBuffer belongs to
@@ -138,7 +140,7 @@ auto tSharedDeviceStaysWithTheMainThread =
     auto reachedFromWorker = false;
 
     auto worker =
-        std::thread([&] { reachedFromWorker = Device::shared().isValid(); });
+        Threads::Thread([&] { reachedFromWorker = Device::shared().isValid(); });
     worker.join();
 
     check(reachedFromWorker);
@@ -159,7 +161,7 @@ auto tDeviceRunsOnAWorkerThread = test("GPU/deviceRunsOnAWorkerThread") = []
     auto ran = false;
     auto valid = false;
 
-    auto worker = std::thread(
+    auto worker = Threads::Thread(
         [&]
         {
             auto device = Device();
@@ -201,8 +203,8 @@ auto tWorkerDevicesRunConcurrently = test("GPU/workerDevicesRunConcurrently") = 
             results[index] = scaleRunsOn(device, scale);
     };
 
-    auto first = std::thread(runOne, 0, 4.f);
-    auto second = std::thread(runOne, 1, 6.f);
+    auto first = Threads::Thread([&] { runOne(0, 4.f); });
+    auto second = Threads::Thread([&] { runOne(1, 6.f); });
 
     first.join();
     second.join();
@@ -210,3 +212,4 @@ auto tWorkerDevicesRunConcurrently = test("GPU/workerDevicesRunConcurrently") = 
     check(results[0]);
     check(results[1]);
 };
+} // namespace MultiDeviceTests

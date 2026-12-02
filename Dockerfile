@@ -30,15 +30,19 @@ ARG CMAKE_VERSION=3.31.6
 # The Wayland half of the graphics backend needs libwayland-client, the
 # protocol XML and wayland-scanner, xkbcommon and libdecor to build, and
 # Weston's headless backend gives the tests a compositor to open windows on
-# (see with-weston below). The text half needs FreeType, HarfBuzz and
-# fontconfig to build, and font files to mean anything once built: every font
+# (see with-weston below). The X11 half needs the xcb libraries and Xvfb,
+# which is the X server with-xvfb starts. The text half needs FreeType,
+# HarfBuzz and fontconfig to build, and font files to mean anything once
+# built: every font
 # test asks fontconfig for a family by name and self-skips when nothing
 # resolves, so an image with no fonts runs the whole Text suite as a silent
 # green. DejaVu is the stock family the defaults name (the -extra package
 # carries the ExtraLight and Condensed faces that weight and width matching
 # needs), Droid Sans Fallback is the CJK fallback a missing glyph lands on, and
-# Noto Color Emoji is the one colour font in the set. CMake itself comes from
-# Kitware to match the version GH Actions ships.
+# Noto Color Emoji is the one colour font in the set. WebKitGTK 4.1 is what the
+# WebView's helper process (eacp-webkit-helper) links; its tests need an X
+# server, so they run under with-xvfb. CMake itself comes from Kitware to match
+# the version GH Actions ships.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         build-essential \
@@ -61,7 +65,17 @@ RUN apt-get update \
         libvulkan1 \
         libwayland-bin \
         libwayland-dev \
+        libwebkit2gtk-4.1-dev \
+        libxcb-cursor-dev \
+        libxcb-icccm4-dev \
+        libxcb-randr0-dev \
+        libxcb-xfixes0-dev \
+        libxcb-xinput-dev \
+        libxcb-xkb-dev \
+        libxcb-xtest0-dev \
+        libxcb1-dev \
         libxkbcommon-dev \
+        libxkbcommon-x11-dev \
         mesa-vulkan-drivers \
         ninja-build \
         pkg-config \
@@ -70,6 +84,7 @@ RUN apt-get update \
         vulkan-validationlayers \
         wayland-protocols \
         weston \
+        xvfb \
     && rm -rf /var/lib/apt/lists/* \
     && ARCH="$(uname -m)" \
     && curl -fsSL "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-${ARCH}.tar.gz" \
@@ -87,9 +102,9 @@ RUN printf '%s\n' \
     '#!/usr/bin/env bash' \
     'set -euo pipefail' \
     'cd /workspace' \
-    'cmake -G Ninja -B build-ci-linux -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_SCAN_FOR_MODULES=OFF -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ "$@"' \
+    'cmake -G Ninja -B build-ci-linux -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_SCAN_FOR_MODULES=OFF -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ "$@"' \
     'cmake --build build-ci-linux' \
-    'ctest --test-dir build-ci-linux --output-on-failure' \
+    'ctest --test-dir build-ci-linux --output-on-failure -LE webview-x11' \
     > /usr/local/bin/ci-build \
     && chmod +x /usr/local/bin/ci-build
 
@@ -99,13 +114,38 @@ RUN printf '%s\n' \
 # CI Vulkan lane runs, copied out of the tree so it is on PATH here:
 #
 #   docker run --rm -v "$PWD":/workspace eacp-ci-linux \
-#       with-weston ctest --test-dir build-ci-linux --output-on-failure
+#       with-weston ctest --test-dir build-ci-linux --output-on-failure \
+#       -E '^(X11|EmbeddedView|NativeChildSurface)(/|$)' -LE webview-x11
+#
+# The three X11 suites are filtered out: each prefers X11 by its own default and
+# there is no X server in a Weston session, so under EACP_REQUIRE_DISPLAY=1
+# their aServerIsPresentWhenRequired cases would fail rather than self-skip.
+# The two steps together are what build.yml runs.
 #
 # EACP_HEADLESS is deliberately not set by the script: a test binary that
 # wants to open windows runs with it unset (or 0), and EACP_REQUIRE_DISPLAY=1
 # makes such a test fail rather than self-skip when no compositor is found.
 # EACP_REQUIRE_FONTS=1 does the same for the font packages installed above.
 COPY Scripts/with-weston /usr/local/bin/with-weston
+
+# The X11 twin of it, over Xvfb: the same windows with EACP_WINDOW_SYSTEM=x11
+# and no window manager at all. Only the suites that open windows run again -
+# everything else already ran under Weston.
+#
+#   docker run --rm -v "$PWD":/workspace eacp-ci-linux \
+#       with-xvfb ctest --test-dir build-ci-linux --output-on-failure \
+#       -R '^(X11|EmbeddedView|NativeChildSurface|Present)(/|$)'
+#
+# The WebView's groups need an X server on its WebKitGTK backend, so they carry
+# the ctest label webview-x11: ci-build and the Weston step leave them out, and
+# they run here, with WebKit's bubblewrap sandbox off (it cannot start in an
+# unprivileged container):
+#
+#   docker run --rm -v "$PWD":/workspace -e EACP_REQUIRE_DISPLAY=1 \
+#       -e WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 eacp-ci-linux \
+#       with-xvfb ctest --test-dir build-ci-linux --output-on-failure \
+#       -L webview-x11 --no-tests=error
+COPY Scripts/with-xvfb /usr/local/bin/with-xvfb
 
 WORKDIR /workspace
 

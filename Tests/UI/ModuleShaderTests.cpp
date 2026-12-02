@@ -1,6 +1,10 @@
 #include "../GPU/CodegenCommon.h"
 
 #include <eacp/GPUWidgets/GPUWidgets.h>
+#include <eacp/GPUWidgets/Path/BackdropKernels.h>
+#include <eacp/GPUWidgets/Path/BinKernels.h>
+#include <eacp/GPUWidgets/Path/PrefixSumKernels.h>
+#include <eacp/Sprites/SpriteShaders.h>
 #include <eacp/Sprites/Sprites.h>
 #include <eacp/Text/Text.h>
 #include <eacp/UI/UI.h>
@@ -52,8 +56,8 @@ auto tTextShaders = test("ModuleShaders/textCompilesAsGlsl") = []
             expectGlslCompiles(graph);
         });
 
-    // The mask arm and the colour arm.
-    check(seen == 2);
+    // The mask arm and the colour arm, each unclipped and clipped.
+    check(seen == 4);
 };
 
 auto tSpriteShaders = test("ModuleShaders/spritesCompileAsGlsl") = []

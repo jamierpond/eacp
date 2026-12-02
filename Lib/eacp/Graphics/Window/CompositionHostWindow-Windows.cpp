@@ -1,10 +1,20 @@
 #include "CompositionHostWindow-Windows.h"
 #include <eacp/Core/Utils/Strings.h>
+#include "../Helpers/ImageConversion-Windows.h"
 #include "../Helpers/SystemAppearance.h"
+#include "../Image/ImageOps.h"
 #include "../Layers/NativeLayer-Windows.h"
+#include "../View/Magnify.h"
 
+#include <eacp/Core/Threads/EventLoop.h>
 #include <eacp/Core/Utils/Singleton.h>
 
+#include <shellapi.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <ranges>
 #include <unordered_map>
 
 namespace eacp::Graphics
@@ -20,6 +30,10 @@ void redrawAllCompositionHosts();
 // (KeyCode::Unknown when unmapped), so KeyEvent::keyCode means the same thing
 // on every platform.
 uint16_t keyCodeFromVirtualKey(int vk);
+uint16_t keyCodeFromKeyMessage(int vk, LPARAM lParam);
+
+// Also Keyboard-Windows.cpp: KeyEvent::charactersIgnoringModifiers for a key.
+std::string charactersIgnoringModifiersForVirtualKey(int vk);
 
 namespace
 {
@@ -28,6 +42,13 @@ namespace
 std::unordered_map<View*, HWND>& contentViewToHwnd()
 {
     return Singleton::getImmortal<std::unordered_map<View*, HWND>>();
+}
+
+// Every live host, so a device loss can rebuild each one's target and root.
+// Main-thread only and immortal, like the view/HWND registry above.
+Vector<CompositionHostWindow*>& compositionHosts()
+{
+    return Singleton::getImmortal<Vector<CompositionHostWindow*>>();
 }
 
 // Virtual key codes - defined manually to reduce Windows.h dependency.
@@ -76,7 +97,300 @@ MouseEvent makeMouseEvent(LPARAM lParam,
     event.modifiers = modifiers;
     return event;
 }
-} // namespace
+
+HCURSOR systemCursorFor(MouseCursor::Shape shape)
+{
+    switch (shape)
+    {
+        case MouseCursor::IBeam:
+            return LoadCursor(nullptr, IDC_IBEAM);
+        case MouseCursor::PointingHand:
+            return LoadCursor(nullptr, IDC_HAND);
+        case MouseCursor::ResizeLeftRight:
+            return LoadCursor(nullptr, IDC_SIZEWE);
+        case MouseCursor::ResizeUpDown:
+            return LoadCursor(nullptr, IDC_SIZENS);
+        case MouseCursor::Crosshair:
+            return LoadCursor(nullptr, IDC_CROSS);
+        case MouseCursor::Default:
+            break;
+    }
+
+    return LoadCursor(nullptr, IDC_ARROW);
+}
+
+struct ImageCursorHandle
+{
+    ImageCursorHandle(HCURSOR handleToUse, int widthToUse, int heightToUse)
+        : handle(handleToUse)
+        , width(widthToUse)
+        , height(heightToUse)
+    {
+    }
+
+    ~ImageCursorHandle()
+    {
+        if (handle != nullptr)
+            DestroyIcon(handle);
+    }
+
+    ImageCursorHandle(const ImageCursorHandle&) = delete;
+    ImageCursorHandle& operator=(const ImageCursorHandle&) = delete;
+
+    HCURSOR handle = nullptr;
+    int width = 0;
+    int height = 0;
+};
+
+int scaledCursorExtent(int pixels, float factor)
+{
+    return std::max(
+        1, static_cast<int>(std::lround(static_cast<float>(pixels) * factor)));
+}
+
+int scaledHotspot(float pixels, float factor, int extent)
+{
+    return std::clamp(static_cast<int>(std::lround(pixels * factor)), 0, extent - 1);
+}
+
+HCURSOR imageCursorFor(const MouseCursor& cursor, float dpiScale)
+{
+    auto image = cursor.getImage();
+    auto factor = dpiScale / cursor.getScale();
+    auto width = scaledCursorExtent(image.width(), factor);
+    auto height = scaledCursorExtent(image.height(), factor);
+
+    auto& cache = *cursor.getNativeCache();
+    auto* cached = static_cast<ImageCursorHandle*>(cache.get());
+
+    if (cached != nullptr && cached->width == width && cached->height == height)
+        return cached->handle;
+
+    auto sized = width == image.width() && height == image.height()
+                     ? image
+                     : resizeBilinear(image, width, height);
+
+    auto hotspot = cursor.getHotspot();
+    auto handle = toHCursor(sized,
+                            scaledHotspot(hotspot.x, factor, width),
+                            scaledHotspot(hotspot.y, factor, height));
+
+    if (handle == nullptr)
+        return systemCursorFor(MouseCursor::Default);
+
+    cache = std::make_shared<ImageCursorHandle>(handle, width, height);
+    return handle;
+}
+
+HCURSOR cursorHandleFor(const MouseCursor& cursor, float dpiScale)
+{
+    if (cursor.isImage())
+        return imageCursorFor(cursor, dpiScale);
+
+    return systemCursorFor(cursor.getShape());
+}
+
+Vector<std::string> draggedFilePaths(IDataObject* data)
+{
+    auto paths = Vector<std::string> {};
+
+    if (data == nullptr)
+        return paths;
+
+    auto format = FORMATETC {CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+    auto medium = STGMEDIUM {};
+
+    if (FAILED(data->GetData(&format, &medium)))
+        return paths;
+
+    if (auto drop = static_cast<HDROP>(GlobalLock(medium.hGlobal)))
+    {
+        auto count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+
+        for (auto index = UINT {0}; index < count; ++index)
+        {
+            auto length = DragQueryFileW(drop, index, nullptr, 0);
+            auto path = std::wstring(length, L'\0');
+            DragQueryFileW(drop, index, path.data(), length + 1);
+            paths.add(Strings::narrow(path));
+        }
+
+        GlobalUnlock(medium.hGlobal);
+    }
+
+    ReleaseStgMedium(&medium);
+    return paths;
+}
+
+DWORD dropEffectFor(bool accepted)
+{
+    return accepted ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+}
+
+POINT toPoint(POINTL point)
+{
+    return {point.x, point.y};
+}
+
+class HostFileDropTarget final : public IDropTarget
+{
+public:
+    explicit HostFileDropTarget(CompositionHostWindow& hostToUse)
+        : host(&hostToUse)
+    {
+    }
+
+    void detach() { host = nullptr; }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** object) override
+    {
+        if (riid == IID_IUnknown || riid == IID_IDropTarget)
+        {
+            *object = static_cast<IDropTarget*>(this);
+            AddRef();
+            return S_OK;
+        }
+
+        *object = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refCount; }
+
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        auto remaining = --refCount;
+
+        if (remaining == 0)
+            delete this;
+
+        return remaining;
+    }
+
+    HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* data,
+                                        DWORD keyState,
+                                        POINTL point,
+                                        DWORD* effect) override
+    {
+        files = draggedFilePaths(data);
+        dragData = data;
+        *effect = answerDragOver(keyState, point, *effect);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE DragOver(DWORD keyState,
+                                       POINTL point,
+                                       DWORD* effect) override
+    {
+        *effect = answerDragOver(keyState, point, *effect);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE DragLeave() override
+    {
+        if (host != nullptr)
+            host->fileDragLeave();
+
+        files.clear();
+        dragData.Reset();
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE Drop(IDataObject* data,
+                                   DWORD keyState,
+                                   POINTL point,
+                                   DWORD* effect) override
+    {
+        auto dropped = draggedFilePaths(data);
+        auto drag = OleFileDrag {data, keyState, *effect};
+        files.clear();
+        dragData.Reset();
+
+        *effect = dropEffectFor(host != nullptr && !dropped.empty()
+                                && host->fileDrop(dropped, toPoint(point), drag));
+        return S_OK;
+    }
+
+private:
+    DWORD answerDragOver(DWORD keyState, POINTL point, DWORD allowedEffects)
+    {
+        auto drag = OleFileDrag {dragData.Get(), keyState, allowedEffects};
+
+        return dropEffectFor(host != nullptr && !files.empty()
+                             && host->fileDragOver(files, toPoint(point), drag));
+    }
+
+    CompositionHostWindow* host = nullptr;
+    Vector<std::string> files;
+    ComPtr<IDataObject> dragData;
+    std::atomic<ULONG> refCount {1};
+};
+
+// Holds a host's routed OLE drag for the length of one routed call.
+class RoutedOleFileDrag
+{
+public:
+    RoutedOleFileDrag(OleFileDrag& slotToUse, const OleFileDrag& drag)
+        : slot(slotToUse)
+    {
+        slot = drag;
+    }
+
+    ~RoutedOleFileDrag() { slot = {}; }
+
+    RoutedOleFileDrag(const RoutedOleFileDrag&) = delete;
+    RoutedOleFileDrag& operator=(const RoutedOleFileDrag&) = delete;
+
+private:
+    OleFileDrag& slot;
+};
+
+bool isInViewTree(const View* root, const View* view)
+{
+    if (root == nullptr)
+        return false;
+
+    if (root == view)
+        return true;
+
+    for (auto* subview: root->getSubviews())
+        if (isInViewTree(subview, view))
+            return true;
+
+    return false;
+}
+
+View* deepestFileDropView(View& view, Point position)
+{
+    if (!view.isVisible() || !view.getLocalBounds().contains(position))
+        return nullptr;
+
+    for (auto* child: std::ranges::reverse_view(view.getSubviews()))
+    {
+        auto childBounds = child->getBounds();
+
+        if (auto* found = deepestFileDropView(
+                *child, {position.x - childBounds.x, position.y - childBounds.y}))
+            return found;
+    }
+
+    return view.getProperties().acceptsFileDrops ? &view : nullptr;
+}
+
+Point positionInView(const View& view, Point positionInRoot)
+{
+    auto local = positionInRoot;
+
+    for (auto* current = &view; current->getParent() != nullptr;
+         current = current->getParent())
+    {
+        auto bounds = current->getBounds();
+        local.x -= bounds.x;
+        local.y -= bounds.y;
+    }
+
+    return local;
+}
 
 void registerContentViewHwnd(View* root, HWND hwnd)
 {
@@ -87,6 +401,7 @@ void unregisterContentViewHwnd(View* root)
 {
     contentViewToHwnd().erase(root);
 }
+} // namespace
 
 HWND findHostHwndForView(View* view)
 {
@@ -100,6 +415,16 @@ HWND findHostHwndForView(View* view)
     auto& map = contentViewToHwnd();
     auto it = map.find(root);
     return it == map.end() ? nullptr : it->second;
+}
+
+void refreshHostCursor(HWND hwnd)
+{
+    if (hwnd == nullptr)
+        return;
+
+    for (auto* host: compositionHosts())
+        if (host->hwnd == hwnd)
+            host->refreshCursor();
 }
 
 void repaintViewTree(View* view)
@@ -153,12 +478,6 @@ void markViewTreeLayersDirty(const View* view)
         markViewTreeLayersDirty(subview);
 }
 
-// Every live host, so a device loss can rebuild each one's target and root.
-// Main-thread only and immortal, like the view/HWND registry above.
-Vector<CompositionHostWindow*>& compositionHosts()
-{
-    return Singleton::getImmortal<Vector<CompositionHostWindow*>>();
-}
 } // namespace
 
 bool isHostWindowTransparent(HWND hwnd)
@@ -171,6 +490,18 @@ bool isHostWindowTransparent(HWND hwnd)
             return host->transparentBackground;
 
     return false;
+}
+
+OleFileDrag currentOleFileDrag(HWND hwnd)
+{
+    if (hwnd == nullptr)
+        return {};
+
+    for (auto* host: compositionHosts())
+        if (host->hwnd == hwnd)
+            return host->getRoutedOleFileDrag();
+
+    return {};
 }
 
 // Called by the rendering-device recovery in D2DFactory-Windows.cpp. Unlike
@@ -209,18 +540,28 @@ void CompositionHostWindow::initializeComposition(bool topMost)
     if (!hwnd)
         return;
 
+    // A new host can be the first use of the devices since a detach dropped
+    // the retry scheduled for them. A registered host is being rebuilt by a
+    // recovery that has already rescheduled or finished: nothing to resume.
+    if (!compositionHosts().contains(this))
+        resumeDeviceRecovery();
+
     topMostTarget = topMost;
+
+    // Drop anything built against a previous device before rebuilding, and
+    // before finding there is nothing to rebuild with: a device-loss recovery
+    // can bring the rendering device back without a composition device, and
+    // the old target and root are dead either way.
+    rootVisual.Reset();
+    target.Reset();
+    generation = getCompositionGeneration();
+
+    // With or without a device: a recovery that brings one back rebuilds it.
+    EA::Vectors::addIfNotThere(compositionHosts(), this);
 
     auto* device = getCompositionDevice();
     if (!device)
         return;
-
-    EA::Vectors::addIfNotThere(compositionHosts(), this);
-
-    // Drop anything built against a previous device before rebuilding.
-    rootVisual.Reset();
-    target.Reset();
-    generation = getCompositionGeneration();
 
     if (FAILED(device->CreateTargetForHwnd(hwnd, topMost, target.GetAddressOf())))
     {
@@ -290,6 +631,7 @@ void CompositionHostWindow::attachContentView(View* view)
         return;
 
     registerContentViewHwnd(view, hwnd);
+    registerFileDrops();
 
     RECT clientRect;
     GetClientRect(hwnd, &clientRect);
@@ -298,6 +640,12 @@ void CompositionHostWindow::attachContentView(View* view)
                      0.f,
                      static_cast<float>(clientRect.right) / scale,
                      static_cast<float>(clientRect.bottom) / scale});
+    Threads::callAsync(
+        [weak = std::weak_ptr<CompositionHostWindow*>(lifetime)]
+        {
+            if (auto host = weak.lock())
+                (*host)->layOutContentView();
+        });
 
     auto* viewVisual = static_cast<IDCompositionVisual2*>(view->getHandle());
 
@@ -381,6 +729,37 @@ void CompositionHostWindow::setMouseLocked(bool locked)
         disengageMouseLock();
 }
 
+bool CompositionHostWindow::applyCursorUnderPointer()
+{
+    if (contentView == nullptr || mouseLockEngaged)
+        return false;
+
+    auto screen = POINT {};
+    GetCursorPos(&screen);
+
+    auto* hit = contentView->hitTest(fromScreenPixels(screen));
+    const auto& cursor =
+        hit != nullptr ? hit->getMouseCursor() : contentView->getMouseCursor();
+
+    SetCursor(cursorHandleFor(cursor, getDpiScale()));
+
+    auto* cache = cursor.getNativeCache();
+    appliedImageCursor = cache != nullptr ? *cache : nullptr;
+
+    return true;
+}
+
+void CompositionHostWindow::refreshCursor()
+{
+    auto screen = POINT {};
+    GetCursorPos(&screen);
+
+    auto capture = GetCapture();
+
+    if (capture == hwnd || (capture == nullptr && WindowFromPoint(screen) == hwnd))
+        applyCursorUnderPointer();
+}
+
 void CompositionHostWindow::engageMouseLock()
 {
     if (mouseLockEngaged)
@@ -454,9 +833,98 @@ void CompositionHostWindow::handleLockedMouseMove(LPARAM lParam)
     dispatchMouseToContentView(event);
 }
 
+void CompositionHostWindow::registerFileDrops()
+{
+    if (fileDropTarget != nullptr || hwnd == nullptr)
+        return;
+
+    static thread_local auto oleReady = SUCCEEDED(OleInitialize(nullptr));
+
+    if (!oleReady)
+        return;
+
+    auto* dropTarget = new HostFileDropTarget(*this);
+
+    if (FAILED(RegisterDragDrop(hwnd, dropTarget)))
+    {
+        dropTarget->Release();
+        return;
+    }
+
+    fileDropTarget = dropTarget;
+}
+
+void CompositionHostWindow::revokeFileDrops()
+{
+    if (fileDropTarget == nullptr)
+        return;
+
+    RevokeDragDrop(hwnd);
+    static_cast<HostFileDropTarget*>(fileDropTarget)->detach();
+    fileDropTarget->Release();
+    fileDropTarget = nullptr;
+    fileDragView = nullptr;
+}
+
+View* CompositionHostWindow::fileDropViewAt(Point position) const
+{
+    return contentView != nullptr ? deepestFileDropView(*contentView, position)
+                                  : nullptr;
+}
+
+bool CompositionHostWindow::fileDragOver(const Vector<std::string>& files,
+                                         POINT screenPixels,
+                                         const OleFileDrag& drag)
+{
+    auto routing = RoutedOleFileDrag {routedOleFileDrag, drag};
+    auto position = fromScreenPixels(screenPixels);
+    auto* view = fileDropViewAt(position);
+
+    if (view != fileDragView)
+    {
+        fileDragLeave();
+        fileDragView = view;
+
+        return view != nullptr
+               && view->fileDragEnter(files, positionInView(*view, position));
+    }
+
+    return view != nullptr
+           && view->fileDragMove(files, positionInView(*view, position));
+}
+
+void CompositionHostWindow::fileDragLeave()
+{
+    if (fileDragView != nullptr && isInViewTree(contentView, fileDragView))
+        fileDragView->fileDragExit();
+
+    fileDragView = nullptr;
+}
+
+bool CompositionHostWindow::fileDrop(const Vector<std::string>& files,
+                                     POINT screenPixels,
+                                     const OleFileDrag& drag)
+{
+    auto routing = RoutedOleFileDrag {routedOleFileDrag, drag};
+    auto position = fromScreenPixels(screenPixels);
+    auto* view = fileDropViewAt(position);
+
+    if (view != fileDragView)
+        fileDragLeave();
+
+    fileDragView = nullptr;
+
+    if (view == nullptr)
+        return false;
+
+    view->filesDropped(files, positionInView(*view, position));
+    return true;
+}
+
 void CompositionHostWindow::teardown()
 {
     disengageMouseLock();
+    revokeFileDrops();
 
     if (rootVisual)
         rootVisual->RemoveAllVisuals();
@@ -515,6 +983,18 @@ void CompositionHostWindow::resizeContentViewToClient()
     if (onContentResized)
         onContentResized(static_cast<int>(widthInPoints),
                          static_cast<int>(heightInPoints));
+}
+
+// Attaching sizes the content view at once, usually inside the constructor of
+// the app that owns the window, before it has added the subviews its resized()
+// places. The window is shown and painted there too, so a paint is too early;
+// this pass is deferred a turn, as AppKit lays a window out before first
+// display. Without it those subviews keep zero bounds until a WM_SIZE, which a
+// window shown at its created size never gets.
+void CompositionHostWindow::layOutContentView()
+{
+    if (contentView != nullptr)
+        contentView->setBounds(contentView->getBounds());
 }
 
 void CompositionHostWindow::ensureMouseLeaveTracking()
@@ -600,7 +1080,7 @@ void CompositionHostWindow::dispatchMouseToContentView(MouseEvent event)
     // dragged, an embedded editor a plugin host is resizing), and a start point
     // kept in client space would report that movement as pointer travel. A
     // wheel event has no drag behind it, so it reports itself.
-    if (event.type == MouseEventType::Wheel)
+    if (event.type == MouseEventType::Wheel || event.type == MouseEventType::Magnify)
     {
         event.downPos = event.pos;
     }
@@ -614,6 +1094,14 @@ void CompositionHostWindow::dispatchMouseToContentView(MouseEvent event)
 
     if (event.type == MouseEventType::Moved || event.type == MouseEventType::Dragged)
     {
+        // A locked move already carries its delta: the pointer is put back in
+        // the middle after every report, so its position says nothing.
+        if (!mouseLockEngaged)
+            event.delta =
+                lastPointerPosition ? event.pos - *lastPointerPosition : Point {};
+
+        lastPointerPosition = event.pos;
+
         // Whatever Raw Input has gathered since the last movement was reported.
         // A device that cannot report its own movement (a tablet, a remote
         // desktop) leaves this empty, and the pointer's movement stands in.
@@ -622,9 +1110,54 @@ void CompositionHostWindow::dispatchMouseToContentView(MouseEvent event)
         event.rawDelta = moved ? rawMouseMovement : event.delta;
         rawMouseMovement = {};
     }
+    else if (event.type == MouseEventType::Down || event.type == MouseEventType::Up)
+    {
+        lastPointerPosition = event.pos;
+    }
+    else if (event.type == MouseEventType::Exited)
+    {
+        lastPointerPosition.reset();
+    }
 
     contentView->dispatchMouseEvent(event);
     ensureAllLayersRendered(contentView);
+}
+
+bool CompositionHostWindow::dispatchZoomGesture(LPARAM lParam)
+{
+    auto handle = reinterpret_cast<HGESTUREINFO>(lParam);
+    auto info = GESTUREINFO {};
+    info.cbSize = sizeof(info);
+
+    if (!GetGestureInfo(handle, &info) || info.dwID != GID_ZOOM)
+        return false;
+
+    const auto distance = static_cast<double>(static_cast<DWORD>(info.ullArguments));
+    const auto began = (info.dwFlags & GF_BEGIN) != 0;
+
+    MouseEvent event;
+    event.type = MouseEventType::Magnify;
+    event.button = MouseButton::Other;
+    event.modifiers = getModifiers();
+    event.pos = fromScreenPixels(POINT {info.ptsLocation.x, info.ptsLocation.y});
+
+    if (began)
+    {
+        event.scrollPhase = ScrollPhase::Began;
+    }
+    else
+    {
+        event.scrollPhase =
+            (info.dwFlags & GF_END) != 0 ? ScrollPhase::Ended : ScrollPhase::Changed;
+        event.magnifyScale =
+            magnifyScaleBetweenDistances(zoomGestureDistance, distance);
+    }
+
+    zoomGestureDistance = distance;
+
+    dispatchMouseToContentView(event);
+    CloseGestureInfoHandle(handle);
+    return true;
 }
 
 std::optional<LRESULT> CompositionHostWindow::handleCommonMessage(UINT msg,
@@ -689,6 +1222,12 @@ std::optional<LRESULT> CompositionHostWindow::handleCommonMessage(UINT msg,
             // The matching key-ups go to whoever took focus (e.g. Alt+Tab), so
             // tracked state would otherwise report keys stuck down forever.
             keyState.reset();
+            return std::nullopt;
+
+        case WM_SETCURSOR:
+            if (LOWORD(lParam) == HTCLIENT && reinterpret_cast<HWND>(wParam) == hwnd
+                && applyCursorUnderPointer())
+                return TRUE;
             return std::nullopt;
 
         case WM_ERASEBKGND:
@@ -809,12 +1348,21 @@ std::optional<LRESULT> CompositionHostWindow::handleCommonMessage(UINT msg,
                 event.type = MouseEventType::Wheel;
                 event.modifiers = getModifiers();
 
-                auto wheelDelta = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam));
-                event.delta = (msg == WM_MOUSEWHEEL) ? Point {0.f, wheelDelta}
-                                                     : Point {wheelDelta, 0.f};
+                // In lines, as the other platforms report a notched wheel: a
+                // detent is WHEEL_DELTA, and a precision touchpad sends
+                // fractions of one.
+                auto lines = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam))
+                             / static_cast<float>(WHEEL_DELTA);
+                event.delta =
+                    (msg == WM_MOUSEWHEEL) ? Point {0.f, lines} : Point {lines, 0.f};
                 dispatchMouseToContentView(event);
             }
             return 0;
+
+        case WM_GESTURE:
+            if (contentView && dispatchZoomGesture(lParam))
+                return 0;
+            return std::nullopt;
 
         case WM_KEYDOWN:
         case WM_KEYUP:
@@ -845,20 +1393,21 @@ void CompositionHostWindow::dispatchKeyEvent(UINT msg, WPARAM wParam, LPARAM lPa
         return;
 
     KeyEvent event;
-    event.keyCode = keyCodeFromVirtualKey(vk);
+    event.keyCode = keyCodeFromKeyMessage(vk, lParam);
     event.type = down ? KeyEventType::Down : KeyEventType::Up;
     event.modifiers = getModifiers();
 
     if (down)
     {
         event.characters = takePendingCharacters();
+        event.charactersIgnoringModifiers =
+            charactersIgnoringModifiersForVirtualKey(vk);
         event.isRepeat = (lParam & 0x40000000) != 0;
-        contentView->keyDown(event);
     }
-    else
-    {
-        contentView->keyUp(event);
-    }
+
+    // To the view holding key focus, and up through its parents while each
+    // passes the key on: what the responder chain does for a macOS window.
+    contentView->dispatchKeyEvent(event);
 
     ensureAllLayersRendered(contentView);
 }

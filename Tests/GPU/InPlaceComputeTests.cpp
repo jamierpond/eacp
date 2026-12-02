@@ -1,4 +1,4 @@
-#include "Common.h"
+#include "CpuCrossCheck.h"
 
 #include <cmath>
 #include <string>
@@ -17,27 +17,11 @@
 using namespace nano;
 using namespace eacp;
 using namespace eacp::GPU;
+using namespace eacp::GPU::CrossChecks;
 
 namespace
 {
-bool contains(const std::string& text, const char* needle)
-{
-    return text.find(needle) != std::string::npos;
-}
-
-int occurrences(const std::string& text, const char* needle)
-{
-    auto count = 0;
-    auto length = std::string(needle).size();
-
-    for (auto at = text.find(needle); at != std::string::npos;
-         at = text.find(needle, at + length))
-        ++count;
-
-    return count;
-}
-
-constexpr auto elementCount = 256;
+constexpr auto geluElementCount = 256;
 
 // The exact GELU, over the buffer it was handed and nothing else.
 struct InPlaceGeluKernel final : ComputeProgram
@@ -66,38 +50,26 @@ double geluReference(double x)
 auto tInPlaceGeluRewritesItsOwnBuffer =
     test("InPlace/aKernelRewritesTheBufferItWasHanded") = []
 {
-    auto& device = Device::shared();
-
-    if (!device.isValid())
-        return;
-
     auto values = Vector<float> {};
 
-    for (auto i = 0; i < elementCount; ++i)
+    for (auto i = 0; i < geluElementCount; ++i)
         values.add(((float) i - 128.f) / 32.f);
 
-    auto bytes = elementCount * (int) sizeof(float);
-    auto buffer = device.makeBuffer(values.data(), bytes, BufferUsage::Storage);
-
     auto kernel = InPlaceGeluKernel {};
-    kernel.output = buffer;
-    kernel.prepare(device);
 
-    auto commands = device.makeCommandBuffer();
+    CrossCheck {kernel}
+        .output(kernel.output, values)
+        .run(geluElementCount,
+             [&](const Readback& readback)
+             {
+                 const auto& result = readback.floats(kernel.output);
 
-    {
-        auto pass = commands.beginCompute();
-        pass.dispatch(kernel, elementCount);
-    }
-
-    commands.commit();
-
-    auto result = Vector<float>(elementCount);
-    buffer.read(result.data(), bytes);
-
-    for (auto i = 0; i < elementCount; ++i)
-        check(std::fabs((double) result[i] - geluReference((double) values[i]))
-              <= 1.0e-5);
+                 for (auto i = 0; i < geluElementCount; ++i)
+                     check(std::fabs((double) result[i]
+                                     - geluReference((double) values[i]))
+                               <= 1.0e-5,
+                           readback.name());
+             });
 };
 
 // The read is emitted as a statement ahead of the store, on both backends, so

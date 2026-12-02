@@ -3,6 +3,8 @@
 
 #include "Snapshot-Apple.h"
 
+#include <eacp/Core/ObjC/Strings.h>
+
 namespace eacp::Graphics::detail
 {
 namespace
@@ -34,8 +36,10 @@ void takeAppleSnapshot(WKWebView* webView, WebView::SnapshotCallback callback)
 
                            if (error != nil)
                            {
-                               auto* desc = error.localizedDescription.UTF8String;
-                               errorStr = desc != nullptr ? desc : "snapshot failed";
+                               errorStr = Strings::toStdString(error);
+
+                               if (errorStr.empty())
+                                   errorStr = "snapshot failed";
                            }
                            else if (image != nil)
                                bytes = encodeAsPng(image, errorStr);
@@ -43,8 +47,8 @@ void takeAppleSnapshot(WKWebView* webView, WebView::SnapshotCallback callback)
                                errorStr = "snapshot returned no image";
 
                            eacp::Threads::callAsync(
-                               [callback, bytes = std::move(bytes), errorStr]() mutable
-                               { callback(std::move(bytes), errorStr); });
+                               [callback, pngBytes = std::move(bytes), errorStr]() mutable
+                               { callback(std::move(pngBytes), errorStr); });
                          }];
 }
 } // namespace eacp::Graphics::detail

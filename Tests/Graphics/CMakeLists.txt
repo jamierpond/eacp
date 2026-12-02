@@ -21,32 +21,51 @@ set(graphics_test_sources
         ColorTests.cpp
         CursorTests.cpp
         DisplayTests.cpp
+        EventLoopTests.cpp
+        FileDragTests.cpp
+        FramePacerTests.cpp
+        GameInputTests.cpp
         ImageOpsTests.cpp
+        ImageTests.cpp
         KeyCodeTests.cpp
+        MagnifyTests.cpp
         MenuCommandsTests.cpp
         MenuTests.cpp
+        MouseTrackingLifetimeTests.cpp
+        OptionalViewTests.cpp
         RectTests.cpp
         RoundedRectTests.cpp
         ScrollWheelTests.cpp
         SizeConstraintTests.cpp
         TestMain.cpp
+        TouchTests.cpp
+        ViewLifetimeTests.cpp
         ViewVisibilityTests.cpp
         ViewWindowTests.cpp
         WindowTests.cpp)
 
-# The two that need a platform image codec or a 2D Context. Listed rather than
+# The ones that need a platform image codec or a 2D Context. Listed rather than
 # left to self-skip: a suite that skips every case still reports as a pass.
-if (EACP_HAS_CONTEXT)
-    list(APPEND graphics_test_sources
-            ImageTests.cpp
-            RenderToImageTests.cpp)
+# Android and desktop Linux have a codec without a Context.
+if (EACP_HAS_CONTEXT OR ANDROID OR LINUX)
+    list(APPEND graphics_test_sources ImageCodecTests.cpp)
 endif ()
 
-# The two Linux tables with no portable half: the commands a Path records, and
-# the framework's KeyCodes against the kernel's evdev numbering.
+if (EACP_HAS_CONTEXT)
+    list(APPEND graphics_test_sources RenderToImageTests.cpp)
+endif ()
+
+# The Linux tables with no portable half: the commands a Path records, the
+# framework's KeyCodes against the kernel's evdev numbering, and the evdev
+# gamepad mapping (with a uinput pad driven through the whole backend where
+# /dev/uinput is the user's to write). And the window half of the in-window
+# menu bar (MenuBarTests-Linux): layout, size, routing and shortcuts, with a
+# stand-in for the bar eacp-ui draws.
 if (LINUX)
     list(APPEND graphics_test_sources
+            GameInputTests-Linux.cpp
             KeyCodeTests-Linux.cpp
+            MenuBarTests-Linux.cpp
             PathTests-Linux.cpp)
 endif ()
 
@@ -68,6 +87,10 @@ if (APPLE AND NOT IOS)
     list(APPEND graphics_test_sources
             CursorTests-macOS.mm
             EmbeddedViewTests-macOS.mm
+            FileDragTests-macOS.mm
+            FileDropTests-macOS.mm
+            KeyForwardingTests-macOS.mm
+            MagnifyTests-macOS.mm
             MenuTests-macOS.mm
             NativeChildSurfaceTests-macOS.mm
             ScrollWheelTests-macOS.mm
@@ -75,10 +98,23 @@ if (APPLE AND NOT IOS)
             WindowTests-macOS.mm)
 endif ()
 
+# The iOS twin of EmbeddedViewTests-macOS: the surface inside a host's UIView,
+# which is what an AUv3's view controller hands an editor. CI builds it with
+# the rest of the simulator build; nothing in CI runs it.
+if (IOS)
+    list(APPEND graphics_test_sources EmbeddedViewTests-iOS.mm)
+endif ()
+
 if (WIN32)
     list(APPEND graphics_test_sources
             CompositionPixelTests-Windows.cpp
-            WindowGeometryTests-Windows.cpp)
+            KeyFocusTests-Windows.cpp
+            KeyForwardingTests-Windows.cpp
+            MouseDeltaTests-Windows.cpp
+            MouseWheelTests-Windows.cpp
+            NativeChildSurfaceTests-Windows.cpp
+            WindowGeometryTests-Windows.cpp
+            WindowLayoutTests-Windows.cpp)
 endif ()
 
 nano_add_executable(GraphicsTests
@@ -90,10 +126,22 @@ nano_add_executable(GraphicsTests
 if (APPLE AND NOT IOS)
     set_target_properties(GraphicsTests PROPERTIES OBJCXX_STANDARD 20)
     target_link_libraries(GraphicsTests PRIVATE "-framework AppKit")
+elseif (IOS)
+    set_target_properties(GraphicsTests PROPERTIES OBJCXX_STANDARD 20)
+    target_link_libraries(GraphicsTests PRIVATE "-framework UIKit")
 endif ()
 
-# A binary of its own because this one must NOT be headless, unlike
-# GraphicsTests. It attaches a wl_shm buffer to a subsurface, hence eacp-wayland.
+# Four binaries of their own. The three window suites must NOT be headless,
+# unlike GraphicsTests, and each needs the raw client library a case reaches
+# for: WaylandWindowTests attaches a wl_shm buffer to a subsurface, and
+# X11WindowTests and EmbeddedViewTests open a second connection so what they
+# assert about a window comes from the server rather than from the backend
+# under test, and drive real pointer and key input into it through XTest.
+#
+# EmbeddedViewTests and DisplayLinkTests have a plain main because they play
+# host to the loop rather than running it: pumpEventLoop refuses re-entry, so a
+# case inside Apps::run would pump nothing (plan.md stage 0's note, and D6 -
+# an embedded surface never runs the loop it is in).
 if (LINUX)
     nano_add_executable(WaylandWindowTests
             NO_MAIN
@@ -102,4 +150,82 @@ if (LINUX)
             TARGETS eacp-graphics)
 
     target_link_libraries(WaylandWindowTests PRIVATE eacp-wayland)
+
+    nano_add_executable(X11WindowTests
+            NO_MAIN
+            SOURCES
+                X11ClipboardTests-Linux.cpp
+                X11WindowTests-Linux.cpp
+            TARGETS eacp-graphics)
+
+    # XTest is the tests' alone: it synthesises the pointer and key events the
+    # input cases need, and nothing in the library ever asks a server to make
+    # up input.
+    include(FindPkgConfig)
+    pkg_check_modules(EACP_XTEST IMPORTED_TARGET xcb-xtest)
+
+    target_link_libraries(X11WindowTests PRIVATE eacp-x11)
+
+    if (EACP_XTEST_FOUND)
+        target_link_libraries(X11WindowTests PRIVATE PkgConfig::EACP_XTEST)
+        target_compile_definitions(X11WindowTests PRIVATE EACP_HAS_XTEST=1)
+    endif ()
+
+    # The one suite that plays host to eacp: its own connection owns the parent
+    # window the surface is embedded in, and XTest is how a click reaches it.
+    nano_add_executable(EmbeddedViewTests
+            NO_MAIN
+            SOURCES
+                EmbeddedViewTests-Linux.cpp
+            TARGETS eacp-graphics)
+
+    target_link_libraries(EmbeddedViewTests PRIVATE eacp-x11)
+
+    if (EACP_XTEST_FOUND)
+        target_link_libraries(EmbeddedViewTests PRIVATE PkgConfig::EACP_XTEST)
+        target_compile_definitions(EmbeddedViewTests PRIVATE EACP_HAS_XTEST=1)
+    endif ()
+
+    # The other direction: a foreign client parented into one of our layouts,
+    # played by a second connection of the test's own.
+    nano_add_executable(NativeChildSurfaceTests
+            NO_MAIN
+            SOURCES
+                NativeChildSurfaceTests-Linux.cpp
+            TARGETS eacp-graphics)
+
+    target_link_libraries(NativeChildSurfaceTests PRIVATE eacp-x11)
+
+    nano_add_executable(DisplayLinkTests
+            NO_MAIN
+            SOURCES
+                DisplayLinkTests-Linux.cpp
+            TARGETS eacp-graphics)
+endif ()
+
+# The system clipboard is one object shared with the whole machine, so every
+# group that copies to it takes the lock Tests/Core's Clipboard group takes.
+# Everything that opens a window on the X11 lane takes one more, the embedded
+# surfaces included: each of those maps a host window of its own. There is no
+# window manager under Scripts/with-xvfb, so every window a group opens lands at
+# the same place and over whatever is already there: the window underneath gets
+# an Expose on its presenting child and repaints, which is a frame nobody asked
+# for (Present/continuousModeKeepsPresenting counted them and failed). The
+# display also has exactly one pointer, one keyboard and one focus, which the
+# X11 cases drive through XTest and read back.
+if (LINUX AND NOT CMAKE_CROSSCOMPILING)
+    set(linux_lock_file "${CMAKE_CURRENT_BINARY_DIR}/LinuxSerialisation.cmake")
+
+    file(WRITE "${linux_lock_file}"
+            "set_tests_properties(Wayland PROPERTIES\n"
+            "        RESOURCE_LOCK eacp-system-clipboard)\n"
+            "set_tests_properties(X11 PROPERTIES\n"
+            "        RESOURCE_LOCK \"eacp-linux-display;eacp-system-clipboard\")\n"
+            "set_tests_properties(EmbeddedView PROPERTIES\n"
+            "        RESOURCE_LOCK eacp-linux-display)\n"
+            "set_tests_properties(NativeChildSurface PROPERTIES\n"
+            "        RESOURCE_LOCK eacp-linux-display)\n")
+
+    set_property(DIRECTORY APPEND PROPERTY
+            TEST_INCLUDE_FILES "${linux_lock_file}")
 endif ()

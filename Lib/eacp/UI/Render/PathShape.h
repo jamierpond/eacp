@@ -1,11 +1,16 @@
 #pragma once
 
 #include "CoverageAtlas.h"
-#include "MaskCache.h"
+
+#include <eacp/GPUWidgets/Path/CoverageBatch.h>
+#include <eacp/GPUWidgets/Path/PathRasterizer.h>
+#include <eacp/GPUWidgets/Path/PathStroker.h>
+#include <eacp/GPUWidgets/Path/PathTessellator.h>
 
 namespace eacp::UI
 {
 class Component;
+class MaskCache;
 
 // A vector shape a component draws: the path, the coverage a kernel rasterized
 // for it, and the slot of the shared atlas that coverage lives in.
@@ -13,12 +18,26 @@ class Component;
 // It exists as a member of the widget rather than as an argument to a paint
 // call, and that is the whole design. Rasterizing is a compute dispatch, and a
 // compute pass can only be recorded *before* the render pass that samples what
-// it wrote -- so it cannot happen inside paint(). Setting the path is therefore
-// what schedules the work: call it from resized(), or when the value the shape
-// depends on changes, and the host runs everything dirty at the top of the very
-// next frame, before the pass that draws it. No latency, no stale frame, and
-// the cost model is visible in the API - building a shape is a thing you do
-// when the geometry changes, and drawing one is a quad.
+// it wrote -- so it cannot happen inside the fillPath call that draws it.
+// Setting the path is therefore what schedules the work, and the cost model is
+// visible in the API - building a shape is a thing you do when the geometry
+// changes, and drawing one is a quad.
+//
+// The usual place to set it is resized(), or wherever the value the shape
+// depends on changes: the host runs everything dirty at the top of the very
+// next frame, before anything is painted, so the paint() that draws it already
+// sees the new mask.
+//
+// Setting it inside paint() works too, and is drawn on the same frame: the
+// host rasterizes what the walk set once the walk is over, still before the
+// pass that draws it, and paints the component once more against the new mask
+// -- where setting the same geometry again is free. So it costs the component
+// a second paint() on the frames its geometry changes, and nothing on the
+// others. Three cases draw one frame late instead, each with the frame after
+// it asked for: a shape set while a Layer's captured subtree is being
+// recorded, or from a Layer's onPaint, whose layer has already been rendered
+// by then; and one the atlas has no room for without moving everything
+// already recorded, which is not reported as dropped meanwhile.
 //
 //   struct Knob final : Component
 //   {
@@ -81,21 +100,22 @@ public:
     // Takes effect at the next rasterization, so setting it before the path is
     // the usual order.
     void setBacking(Backing newBacking);
-    Backing getBacking() const { return backing; }
+    Backing getBacking() const;
 
     // Whether this shape ended up as triangles rather than a mask -- which is
     // worth being able to read, because it is the difference between costing the
     // atlas nothing and costing it the shape's whole area.
-    bool isMeshed() const { return !mesh.empty(); }
+    bool isMeshed() const;
 
     // Whether this shape draws through a mask somebody else rasterized. True of
     // every copy but the first of a shape an interface repeats, and the figure
     // that says how much of the atlas repetition is costing nothing.
-    bool isSharingMask() const { return sharing; }
+    bool isSharingMask() const;
 
     // The geometry, in the owning component's points. Marks the shape for
-    // rasterization at the top of the next frame; cheap enough to call whenever
-    // the geometry actually changes, and nothing else triggers the work.
+    // rasterization at the top of the next frame -- or, called from a paint(),
+    // later in the frame being painted; cheap enough to call whenever the
+    // geometry actually changes, and nothing else triggers the work.
     //
     // Setting the same geometry again costs the hash of it and nothing else:
     // no dispatch, no repaint of the owner. A resized() may therefore rebuild
@@ -125,18 +145,18 @@ public:
     Rect getBounds() const;
 
     // The atlas rect the quad samples.
-    Rect getMaskUV() const { return maskUV; }
+    Rect getMaskUV() const;
 
     // The triangles, in the owning component's points, for a shape that ended up
     // meshed. Empty for one backed by a mask.
-    const Vector<GPUWidgets::MeshVertex>& getMesh() const { return mesh; }
+    const Vector<GPUWidgets::MeshVertex>& getMesh() const;
 
     // True when this shape has geometry and no mask, the atlas having had no
     // room for it. It stays true until the shape is rasterized again, which is
     // what makes it a count of what is missing from the picture rather than of
     // what happened during one frame -- the frame after a drop allocates
     // nothing at all, and the shape is just as absent.
-    bool wasDropped() const { return dropped; }
+    bool wasDropped() const;
 
 private:
     friend class ComponentHost;
@@ -162,13 +182,14 @@ private:
     // The atlas moved everything, or the display did: whatever was rasterized
     // is no longer where the uv says it is, and the slot it was in belongs to
     // somebody else now.
-    void invalidate()
-    {
-        dirty = true;
-        placed = false;
-    }
+    void invalidate();
 
-    bool isDirty() const { return dirty; }
+    bool isDirty() const;
+
+    // Marks the shape for rasterization and tells whoever has to record it
+    // again: the owner, by repaint(), or the host, when a paint() is running
+    // and the frame it is building can still draw the change.
+    void changed();
 
     Component& owner;
 

@@ -1,9 +1,9 @@
 #include <NanoTest/NanoTest.h>
+#include <eacp/Core/Threads/Thread.h>
 #include <eacp/GPU/Spirv/SpirvCompiler.h>
 
 #include <chrono>
 #include <iostream>
-#include <thread>
 
 using namespace nano;
 using namespace eacp::GPU::Spirv;
@@ -163,6 +163,23 @@ auto tUniformBlockAndSamplerCompile =
     test("Spirv/uniformBlockAndSamplerCompile") = []
 { checkIsSpirvModule(compileGlsl(Stage::Fragment, texturedQuadSource())); };
 
+// Word 1 of a module is its SPIR-V version, 0x00MMmm00.
+auto tTargetSetsTheSpirvVersion = test("Spirv/targetSetsTheSpirvVersion") = []
+{
+    const auto versionFor = [](Target target)
+    {
+        const auto result =
+            compileGlsl(Stage::Fragment, texturedQuadSource(), target);
+        checkIsSpirvModule(result);
+
+        return result.words.size() > 1 ? result.words[1] : 0u;
+    };
+
+    check(versionFor(Target::vulkan11Spirv13) == 0x00010300u);
+    check(versionFor(Target::vulkan11Spirv14) == 0x00010400u);
+    check(versionFor(Target::vulkan13Spirv16) == 0x00010600u);
+};
+
 auto tErrorReportsLineAndIdentifier =
     test("Spirv/errorReportsLineAndIdentifier") = []
 {
@@ -201,10 +218,10 @@ auto tConcurrentCompilesWork = test("Spirv/concurrentCompilesWork") = []
     auto vertex = CompileResult {};
     auto fragment = CompileResult {};
 
-    auto vertexWorker = std::thread(
+    auto vertexWorker = eacp::Threads::Thread(
         [&vertex] { vertex = compileGlsl(Stage::Vertex, texturedQuadSource()); });
 
-    auto fragmentWorker = std::thread(
+    auto fragmentWorker = eacp::Threads::Thread(
         [&fragment]
         { fragment = compileGlsl(Stage::Fragment, texturedQuadSource()); });
 

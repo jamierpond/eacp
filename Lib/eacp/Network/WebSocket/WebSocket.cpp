@@ -1,10 +1,9 @@
 #include "Backend.h"
 
 #include <eacp/Core/Threads/EventLoop.h>
-#include <eacp/Core/Threads/ThreadUtils.h>
+#include <eacp/Core/Threads/Thread.h>
 
 #include <atomic>
-#include <thread>
 
 namespace eacp::WebSocket
 {
@@ -33,8 +32,8 @@ public:
 
     void received(Message message) override
     {
-        deliver([message = std::move(message)](WebSocketEndpoint& self)
-                { self.deliverReceived(message); });
+        deliver([incoming = std::move(message)](WebSocketEndpoint& self)
+                { self.deliverReceived(incoming); });
     }
 
     void closed(int code, const std::string& reason) override
@@ -260,7 +259,7 @@ struct Connection::Impl
             waking->closeTimedOut();
         };
 
-        std::thread(wait).detach();
+        Threads::launch(wait, {.name = "WebSocket Close"});
     }
 
     std::string url;

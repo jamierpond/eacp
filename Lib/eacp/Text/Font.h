@@ -1,7 +1,5 @@
 #pragma once
 
-#include "Common.h"
-
 #include <cstdint>
 #include <string>
 
@@ -37,13 +35,36 @@ constexpr bool isItalic(FontStyle style)
 // its 100 (thin) to 900 (black) scale, 400 regular and 700 bold, and the
 // slant. The axis FontStyle folds to two bits, kept beside it rather than
 // in it so a caller that has only ever wanted bold-or-not keeps its enum.
+//
+// `synthesizeItalic` is what an italic asked of a family with no italic face
+// gets: the upright face sheared by syntheticItalicAngle when true, as
+// DirectWrite's oblique simulation and a browser's synthetic italic draw it,
+// and the upright face as it is when false (CSS's `font-synthesis-style:
+// none`). The shear moves no advance, so a line measures the same either way.
 struct FontVariant
 {
     int weight = 400;
     bool italic = false;
+    bool synthesizeItalic = true;
 
     bool operator==(const FontVariant&) const = default;
 };
+
+// The lean of a synthetic italic, in degrees clockwise from upright: CSS's
+// default oblique angle, the quarter-em-per-em shear browsers draw one at.
+constexpr float syntheticItalicAngle = 14.f;
+
+constexpr bool wantsSyntheticItalic(const FontVariant& variant, bool faceIsItalic)
+{
+    return variant.italic && variant.synthesizeItalic && !faceIsItalic;
+}
+
+// An italic that may not be synthesized is a face of its own wherever faces
+// are cached; upright, the flag changes nothing and keys nothing.
+constexpr bool withholdsSyntheticItalic(const FontVariant& variant)
+{
+    return variant.italic && !variant.synthesizeItalic;
+}
 
 constexpr FontVariant variantOf(FontStyle style)
 {
@@ -64,20 +85,18 @@ constexpr int weightClass(int weight)
     return (clamped + 50) / 100 * 100;
 }
 
+// One number per face a rasterizer builds for a variant.
+constexpr int faceKeyOf(const FontVariant& variant)
+{
+    return weightClass(variant.weight) * 4 + (variant.italic ? 1 : 0)
+           + (withholdsSyntheticItalic(variant) ? 2 : 0);
+}
+
 // The platform's stock fixed-pitch face. No family name ships on all three
 // systems, so asking for a literal one gets you a substitute on the others —
 // a proportional substitute, which quietly loses the property most callers of a
 // monospace family wanted in the first place.
-constexpr const char* defaultMonospaceFamily()
-{
-    if constexpr (Platform::isWindows())
-        return "Consolas";
-
-    if constexpr (Platform::isLinux())
-        return "DejaVu Sans Mono";
-
-    return "Menlo";
-}
+const char* defaultMonospaceFamily();
 
 // What to rasterize with.
 //
@@ -91,7 +110,7 @@ struct FontRequest
     float pointSize = 13.f;
     float scale = 1.f;
 
-    float pixelSize() const { return pointSize * scale; }
+    constexpr float pixelSize() const { return pointSize * scale; }
 };
 
 // A face named completely: the family and size a FontStyle cannot vary, and the
@@ -111,10 +130,23 @@ struct Font
     // takes it from the style: 400, or 700 when the style is bold.
     int weight = 0;
 
-    FontVariant variant() const
+    // Whether an italic the family has no face for is drawn sheared; see
+    // FontVariant.
+    bool synthesizeItalic = true;
+
+    // Extra space between characters, in points: CSS's `letter-spacing`, a
+    // tracking value added after shaping, so the kerning and ligatures inside
+    // a cluster survive it. Negative tightens. It goes between clusters and not
+    // after the last one, so a string of n clusters grows by letterSpacing
+    // times n - 1. A property of how a face is laid out rather than of the face
+    // itself: sameFace and variant() ignore it, so it costs no glyphs.
+    float letterSpacing = 0.f;
+
+    constexpr FontVariant variant() const
     {
         return {weight > 0 ? weightClass(weight) : (isBold(style) ? 700 : 400),
-                isItalic(style)};
+                isItalic(style),
+                synthesizeItalic};
     }
 };
 
@@ -125,7 +157,7 @@ struct Font
 // of glyphs per frame of the drag.
 constexpr float faceSizeTolerance = 0.01f;
 
-inline bool sameFace(const Font& a, const Font& b)
+constexpr bool sameFace(const Font& a, const Font& b)
 {
     return a.family == b.family
            && (a.pointSize - b.pointSize) * (a.pointSize - b.pointSize)
@@ -134,6 +166,9 @@ inline bool sameFace(const Font& a, const Font& b)
 
 // Face metrics, in device pixels — the same space GlyphBitmap reports its
 // bearings in. GlyphAtlas divides by the scale before handing anything out.
+//
+// The three vertical distances are all positive: ascent above the baseline,
+// descent below it, and leading the line gap under the descent.
 struct FontMetrics
 {
     float ascent = 0.f;
@@ -144,6 +179,6 @@ struct FontMetrics
     // reports it only as a reasonable column guess.
     float advance = 0.f;
 
-    float lineHeight() const { return ascent + descent + leading; }
+    constexpr float lineHeight() const { return ascent + descent + leading; }
 };
 } // namespace eacp::Text

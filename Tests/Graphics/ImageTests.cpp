@@ -1,58 +1,12 @@
-#include "Common.h"
+#include "ImagePatterns.h"
 
+#include <cstring>
 #include <filesystem>
 
 using namespace nano;
 using eacp::Graphics::Image;
 using eacp::Graphics::ImageData;
-using eacp::Graphics::ImageFormat;
-
-namespace
-{
-// Deterministic, fully opaque RGBA pattern. Opaque alpha keeps the PNG
-// round-trip byte-exact (no premultiplied-alpha precision loss).
-Image makeOpaquePattern(int width, int height)
-{
-    auto rgba = ImageData {};
-    rgba.reserve(width * height * 4);
-    for (auto y = 0; y < height; ++y)
-    {
-        for (auto x = 0; x < width; ++x)
-        {
-            rgba.add(static_cast<std::uint8_t>(x * 7 + 1));
-            rgba.add(static_cast<std::uint8_t>(y * 11 + 2));
-            rgba.add(static_cast<std::uint8_t>((x + y) * 5 + 3));
-            rgba.add(static_cast<std::uint8_t>(255));
-        }
-    }
-    return Image(width, height, std::move(rgba));
-}
-
-// Deterministic pattern with varying (non-opaque) alpha. Exercises the
-// straight-alpha decode path, which must not quantize through a
-// premultiplied bitmap context.
-Image makeTranslucentPattern(int width, int height)
-{
-    auto rgba = ImageData {};
-    rgba.reserve(width * height * 4);
-    for (auto y = 0; y < height; ++y)
-    {
-        for (auto x = 0; x < width; ++x)
-        {
-            rgba.add(static_cast<std::uint8_t>(200 - x * 9));
-            rgba.add(static_cast<std::uint8_t>(40 + y * 13));
-            rgba.add(static_cast<std::uint8_t>(50 + (x + y) * 6));
-            rgba.add(static_cast<std::uint8_t>(16 + x * 17 + y * 3));
-        }
-    }
-    return Image(width, height, std::move(rgba));
-}
-
-std::filesystem::path tempPath(const char* name)
-{
-    return std::filesystem::temp_directory_path() / name;
-}
-} // namespace
+using ImagePatterns::makeOpaquePattern;
 
 auto tConstructsZeroFilled = test("Image/constructsZeroFilledAndTransparent") = []
 {
@@ -119,32 +73,6 @@ auto tInvalidPixelBufferThrows = test("Image/explicitBufferSizeMismatchThrows") 
     check(threw);
 };
 
-auto tPngRoundTripLossless = test("Image/pngRoundTripIsLossless") = []
-{
-    auto original = makeOpaquePattern(8, 5);
-
-    auto png = original.toPng();
-    check(!png.empty());
-
-    auto error = std::string {};
-    auto decoded = Image::decode(png, &error);
-    check(static_cast<bool>(decoded));
-    check(error.empty());
-    check(decoded == original);
-};
-
-auto tPngRoundTripPreservesAlpha = test("Image/pngRoundTripPreservesAlpha") = []
-{
-    auto original = makeTranslucentPattern(9, 7);
-
-    auto decoded = Image::decode(original.toPng());
-    check(static_cast<bool>(decoded));
-    // PNG is lossless and decode must keep straight (non-premultiplied)
-    // alpha, so the bytes survive exactly even for partially transparent
-    // pixels.
-    check(decoded == original);
-};
-
 auto tNegativeDimensionsThrow = test("Image/negativeDimensionsThrow") = []
 {
     auto zeroFillThrew = false;
@@ -172,33 +100,6 @@ auto tNegativeDimensionsThrow = test("Image/negativeDimensionsThrow") = []
     check(bufferThrew);
 };
 
-auto tEncodeFormatDetected = test("Image/decodeAutoDetectsPngAndJpeg") = []
-{
-    auto image = makeOpaquePattern(6, 6);
-
-    auto png = image.encode(ImageFormat::png);
-    auto jpeg = image.encode(ImageFormat::jpeg, 0.85f);
-
-    auto fromPng = Image::decode(png);
-    auto fromJpeg = Image::decode(jpeg);
-
-    check(static_cast<bool>(fromPng));
-    check(static_cast<bool>(fromJpeg));
-    check(fromPng.width() == 6 && fromPng.height() == 6);
-    check(fromJpeg.width() == 6 && fromJpeg.height() == 6);
-};
-
-auto tJpegPreservesDimensions = test("Image/jpegRoundTripPreservesDimensions") = []
-{
-    auto original = makeOpaquePattern(16, 9);
-
-    auto decoded = Image::decode(original.toJpeg(0.9f));
-    check(static_cast<bool>(decoded));
-    check(decoded.isValid());
-    check(decoded.width() == 16);
-    check(decoded.height() == 9);
-};
-
 auto tEqualitySemantics = test("Image/equalitySemantics") = []
 {
     auto a = makeOpaquePattern(4, 4);
@@ -213,43 +114,13 @@ auto tEqualitySemantics = test("Image/equalitySemantics") = []
     check(a != differentSize);
 };
 
-auto tSaveLoadPngRoundTrips = test("Image/saveAndLoadPngRoundTrips") = []
-{
-    auto original = makeOpaquePattern(10, 4);
-    auto path = tempPath("eacp-image-test-roundtrip.png");
-
-    original.save(path);
-    check(std::filesystem::exists(path));
-
-    auto loaded = Image::load(path);
-    check(static_cast<bool>(loaded));
-    check(loaded == original);
-
-    std::filesystem::remove(path);
-};
-
-auto tSaveInfersJpegFromExtension = test("Image/saveInfersJpegFromExtension") = []
-{
-    auto original = makeOpaquePattern(12, 8);
-    auto path = tempPath("eacp-image-test.jpg");
-
-    original.save(path);
-    check(std::filesystem::exists(path));
-
-    auto loaded = Image::load(path);
-    check(static_cast<bool>(loaded));
-    check(loaded.width() == 12 && loaded.height() == 8);
-
-    std::filesystem::remove(path);
-};
-
 auto tSaveUnknownExtensionThrows = test("Image/saveUnknownExtensionThrows") = []
 {
     auto image = makeOpaquePattern(2, 2);
     auto threw = false;
     try
     {
-        image.save(tempPath("eacp-image-test.bmp"));
+        image.save(std::filesystem::temp_directory_path() / "eacp-image-test.bmp");
     }
     catch (const std::runtime_error&)
     {
@@ -280,7 +151,178 @@ auto tLoadMissingFileReturnsInvalid =
     test("Image/loadMissingFileReturnsInvalid") = []
 {
     auto error = std::string {};
-    auto loaded = Image::load(tempPath("eacp-image-does-not-exist.png"), &error);
+    auto loaded = Image::load(std::filesystem::temp_directory_path()
+                                  / "eacp-image-does-not-exist.png",
+                              &error);
     check(!loaded);
     check(!error.empty());
+};
+
+auto tCopySharesPixels = test("Image/copySharesPixels") = []
+{
+    auto original = makeOpaquePattern(4, 4);
+    auto copy = original;
+
+    check(copy.pixels().data() == original.pixels().data());
+    check(copy == original);
+};
+
+auto tSetOnCopyDetaches = test("Image/setOnCopyLeavesOriginalUnchanged") = []
+{
+    auto original = makeOpaquePattern(4, 4);
+    auto before = original.at(0, 0);
+    auto copy = original;
+
+    copy.set(0, 0, eacp::Graphics::Color {0.9f, 0.1f, 0.1f, 1.f});
+
+    check(copy.pixels().data() != original.pixels().data());
+    check(original.at(0, 0).r == before.r);
+    check(std::abs(copy.at(0, 0).r - 0.9f) < 0.01f);
+    check(copy != original);
+};
+
+auto tSetOnUnsharedKeepsBuffer = test("Image/setOnUnsharedImageKeepsBuffer") = []
+{
+    auto image = Image(4, 4);
+    const auto* before = image.pixels().data();
+
+    image.set(1, 1, eacp::Graphics::Color::white());
+
+    check(image.pixels().data() == before);
+};
+
+auto tSetAfterCopyDestroyedKeepsBuffer =
+    test("Image/setAfterLastCopyGoneKeepsBuffer") = []
+{
+    auto image = Image(4, 4);
+    const auto* before = image.pixels().data();
+
+    {
+        auto copy = image;
+        (void) copy;
+    }
+
+    image.set(1, 1, eacp::Graphics::Color::white());
+    check(image.pixels().data() == before);
+};
+
+auto tPrepareUnsharedReuses =
+    test("Image/prepareForOverwriteReusesUnsharedBuffer") = []
+{
+    auto image = Image(4, 4);
+    const auto* before = image.pixels().data();
+
+    auto* out = image.prepareForOverwrite(4, 4);
+
+    check(out == before);
+    check(image.pixels().data() == before);
+};
+
+auto tPrepareSharedTakesFreshBuffer =
+    test("Image/prepareForOverwriteOnSharedTakesFreshBuffer") = []
+{
+    auto original = makeOpaquePattern(4, 4);
+    auto copy = original;
+    auto expected = makeOpaquePattern(4, 4);
+
+    auto* out = copy.prepareForOverwrite(4, 4);
+    check(out != nullptr);
+    check(out != original.pixels().data());
+    std::memset(out, 0, 4 * 4 * 4);
+
+    check(original == expected);
+    check(copy.pixels().data() == out);
+    check(copy.pixels().size() == 4 * 4 * 4);
+    check(copy != original);
+};
+
+auto tNullImageAccessorsAreSafe = test("Image/emptyImageAccessorsAreSafe") = []
+{
+    auto image = Image {};
+
+    check(image.pixels().empty());
+    check(image.at(0, 0).a == 0.f);
+    image.set(0, 0, eacp::Graphics::Color::white());
+    check(image.isEmpty());
+    check(image == Image {});
+
+    auto copy = image;
+    check(copy.isEmpty());
+    check(copy.prepareForOverwrite(0, 0) == nullptr);
+    check(copy.prepareForOverwrite(2, 2) != nullptr);
+    check(copy.isValid());
+    check(image.isEmpty());
+};
+
+auto tMoveLeavesSourceEmpty = test("Image/moveLeavesSourceEmpty") = []
+{
+    auto source = makeOpaquePattern(4, 4);
+    const auto* data = source.pixels().data();
+
+    auto moved = std::move(source);
+
+    check(moved.pixels().data() == data);
+    check(moved.isValid());
+    check(source.isEmpty());
+    check(!source.isValid());
+    check(source.at(0, 0).a == 0.f);
+    source.set(0, 0, eacp::Graphics::Color::white());
+    check(source.isEmpty());
+};
+
+auto tEqualsAcrossSharedCopies = test("Image/equalsAcrossSharedCopies") = []
+{
+    auto a = makeOpaquePattern(4, 4);
+    auto b = a;
+    auto c = makeOpaquePattern(4, 4);
+
+    check(a.equals(b));
+    check(b.equals(c));
+    check(a == c);
+};
+
+auto tCopiesShareOneBufferIdentity = test("Image/copiesShareOneBufferIdentity") = []
+{
+    auto original = makeOpaquePattern(4, 4);
+    auto copy = original;
+
+    check(original.pixelBuffer().lock() != nullptr);
+    check(copy.pixelBuffer().lock() == original.pixelBuffer().lock());
+    check(copy.pixelGeneration() == original.pixelGeneration());
+    check(Image {}.pixelBuffer().expired());
+    check(Image {}.pixelGeneration() == 0);
+
+    copy.set(0, 0, eacp::Graphics::Color::white());
+
+    check(copy.pixelBuffer().lock() != original.pixelBuffer().lock(),
+          "a write detaches");
+};
+
+auto tInPlaceWritesMoveTheGeneration =
+    test("Image/aWriteInPlaceMovesTheGenerationAndNotTheBuffer") = []
+{
+    auto image = Image(4, 4);
+    const auto* before = image.pixels().data();
+    auto generation = image.pixelGeneration();
+
+    // Kept across the writes: weak, so it is not a copy they detach from.
+    auto buffer = image.pixelBuffer();
+
+    image.set(1, 1, eacp::Graphics::Color::white());
+
+    check(image.pixels().data() == before, "held weakly, nothing detached");
+    check(buffer.lock() == image.pixelBuffer().lock());
+    check(image.pixelGeneration() != generation);
+
+    auto afterSet = image.pixelGeneration();
+
+    check(image.prepareForOverwrite(4, 4) == before);
+    check(image.pixelGeneration() != afterSet);
+
+    // A read changes nothing.
+    auto afterOverwrite = image.pixelGeneration();
+    (void) image.at(0, 0);
+    (void) image.pixels();
+
+    check(image.pixelGeneration() == afterOverwrite);
 };

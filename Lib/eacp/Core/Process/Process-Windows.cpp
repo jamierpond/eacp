@@ -1,12 +1,13 @@
 #include "Process.h"
 #include <algorithm>
 
+#include "../Threads/Mutex.h"
+#include "../Threads/Thread.h"
 #include "../Utils/Strings.h"
-#include "../Utils/WinInclude.h"
+#include "../Utils/UniqueHandle-Windows.h"
 
 #include <cwctype>
-#include <mutex>
-#include <thread>
+#include <vector>
 
 namespace eacp::Processes
 {
@@ -63,6 +64,20 @@ std::wstring buildCommandLine(const std::string& executable,
         line.append(quoteArgument(Strings::widen(arg)));
     }
 
+    return line;
+}
+
+// A caller's own command line goes to CreateProcessW exactly as written, the
+// way JUCE's ChildProcess::start(String) passes it, so cmd sees its own syntax
+// (`a.bat && b.exe "x y"`) rather than CommandLineToArgvW escaping. The result
+// is null-terminated and writable, as CreateProcessW requires.
+std::wstring commandLineFor(const ProcessOptions& options)
+{
+    auto line = options.commandLine.empty()
+                    ? buildCommandLine(options.executable, options.arguments)
+                    : Strings::widen(options.commandLine);
+
+    line.push_back(L'\0');
     return line;
 }
 
@@ -131,12 +146,137 @@ std::wstring buildEnvironmentBlock(const Vector<EnvironmentVariable>& overrides)
     block.push_back(L'\0');
     return block;
 }
+
+DWORD creationFlags(const ProcessOptions& options, const std::wstring& environment)
+{
+    DWORD flags = 0;
+
+    if (!environment.empty())
+        flags |= CREATE_UNICODE_ENVIRONMENT;
+
+    if (options.noWindow)
+        flags |= CREATE_NO_WINDOW;
+
+    if (options.newProcessGroup)
+        flags |= CREATE_NEW_PROCESS_GROUP;
+
+    // Held until the job is assigned, so nothing it starts escapes the job.
+    if (options.killDescendants)
+        flags |= CREATE_SUSPENDED;
+
+    return flags;
+}
+
+// GenerateConsoleCtrlEvent reaches the processes of one group attached to the
+// caller's console, so the child must lead a group of its own and share that
+// console: a noWindow child gets a console of its own, a detached one none. An
+// id that leads no group can reach every process on the console, this one
+// included, which is why a child without its own group is refused.
+bool canReceiveConsoleBreak(const ProcessOptions& options)
+{
+    return options.newProcessGroup && !options.noWindow && !options.detached;
+}
+
+// The job is the child's and its descendants' alone: ending it ends them all.
+// Without one (a job this process is in may refuse to nest one) the child runs
+// on its own, and terminating it reaches it alone.
+Windows::UniqueHandle startInJobOfItsOwn(const PROCESS_INFORMATION& info)
+{
+    auto job = Windows::UniqueHandle {CreateJobObjectW(nullptr, nullptr)};
+
+    if (job && !AssignProcessToJobObject(job.get(), info.hProcess))
+        job.reset();
+
+    ResumeThread(info.hThread);
+    return job;
+}
+
+struct ChildStdHandles
+{
+    HANDLE input = nullptr;
+    HANDLE output = nullptr;
+    HANDLE error = nullptr;
+};
+
+std::vector<HANDLE> getDistinctHandles(const ChildStdHandles& handles)
+{
+    auto distinct = std::vector<HANDLE> {};
+
+    for (auto handle: {handles.input, handles.output, handles.error})
+        if (handle != nullptr
+            && std::ranges::find(distinct, handle) == distinct.end())
+            distinct.push_back(handle);
+
+    return distinct;
+}
+
+// Passes exactly the child's std handles through PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+// so a Process started concurrently on another thread never inherits them.
+bool createProcessWithStdHandles(const ProcessOptions& options,
+                                 const ChildStdHandles& handles,
+                                 PROCESS_INFORMATION& info)
+{
+    auto inherited = getDistinctHandles(handles);
+
+    for (auto handle: inherited)
+        SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+
+    auto attributeListSize = SIZE_T {0};
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attributeListSize);
+    auto attributeListStorage = std::vector<char>(attributeListSize);
+    auto attributeList =
+        reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributeListStorage.data());
+
+    if (!InitializeProcThreadAttributeList(attributeList, 1, 0, &attributeListSize))
+        return false;
+
+    const auto inheritsHandles = !inherited.empty();
+
+    if (inheritsHandles)
+        UpdateProcThreadAttribute(attributeList,
+                                  0,
+                                  PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                  inherited.data(),
+                                  inherited.size() * sizeof(HANDLE),
+                                  nullptr,
+                                  nullptr);
+
+    STARTUPINFOEXW startup {};
+    startup.StartupInfo.cb = sizeof startup;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = handles.input;
+    startup.StartupInfo.hStdOutput = handles.output;
+    startup.StartupInfo.hStdError = handles.error;
+    startup.lpAttributeList = attributeList;
+
+    auto commandLine = commandLineFor(options);
+    auto workingDir = Strings::widen(options.workingDirectory);
+    auto environment = buildEnvironmentBlock(options.environment);
+
+    auto created = CreateProcessW(
+        nullptr,
+        commandLine.data(),
+        nullptr,
+        nullptr,
+        inheritsHandles ? TRUE : FALSE,
+        creationFlags(options, environment) | EXTENDED_STARTUPINFO_PRESENT,
+        environment.empty() ? nullptr : (LPVOID) environment.data(),
+        workingDir.empty() ? nullptr : workingDir.c_str(),
+        &startup.StartupInfo,
+        &info);
+
+    DeleteProcThreadAttributeList(attributeList);
+    return created != FALSE;
+}
 } // namespace
 
 struct Process::Native
 {
     explicit Native(ProcessOptions options)
         : detached(options.detached)
+        , killsDescendants(options.killDescendants && !options.detached)
+        , receivesConsoleBreak(canReceiveConsoleBreak(options))
+        , onOutput(std::move(options.onOutput))
     {
         launch(std::move(options));
     }
@@ -144,20 +284,27 @@ struct Process::Native
     ~Native()
     {
         // A detached child is deliberately left running; just drop our handles.
-        if (!detached && isRunning())
-            ::TerminateProcess(processHandle, 1);
+        if (!detached && isStillOwedAnEnd())
+            terminate();
 
         closeInput();
         joinReaders();
-        closeHandles();
     }
 
-    bool launched() const { return processHandle != nullptr; }
+    // A child waited for is done with. One that was not is ended, and with
+    // killsDescendants so is what it started, even if the child itself has
+    // exited: they may still hold the captured output open.
+    bool isStillOwedAnEnd() const
+    {
+        return killsDescendants ? !waitedFor : isRunning();
+    }
+
+    bool launched() const { return processHandle.isValid(); }
     long id() const { return (long) processId; }
 
     bool isRunning() const
     {
-        if (processHandle == nullptr)
+        if (!processHandle)
             return false;
 
         return !reap(false);
@@ -167,20 +314,32 @@ struct Process::Native
     {
         joinReaders();
         reap(true);
+        waitedFor = true;
         return exitCode();
     }
 
     void terminate()
     {
-        if (processHandle != nullptr)
-            ::TerminateProcess(processHandle, 1);
+        if (job)
+            TerminateJobObject(job.get(), 1);
+        else if (processHandle)
+            ::TerminateProcess(processHandle.get(), 1);
     }
 
     void kill() { terminate(); }
 
+    // Fails by itself when this process has no console to send it through.
+    bool requestStop()
+    {
+        if (!receivesConsoleBreak || !isRunning())
+            return false;
+
+        return GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, processId) != FALSE;
+    }
+
     bool writeToInput(const std::string& data)
     {
-        if (inputWrite == nullptr)
+        if (!inputWrite)
             return false;
 
         auto total = 0;
@@ -192,7 +351,7 @@ struct Process::Native
             DWORD written = 0;
 
             if (!WriteFile(
-                    inputWrite, data.data() + total, chunk, &written, nullptr))
+                    inputWrite.get(), data.data() + total, chunk, &written, nullptr))
                 return false;
 
             total += (int) written;
@@ -201,24 +360,17 @@ struct Process::Native
         return true;
     }
 
-    void closeInput()
-    {
-        if (inputWrite != nullptr)
-        {
-            CloseHandle(inputWrite);
-            inputWrite = nullptr;
-        }
-    }
+    void closeInput() { inputWrite.reset(); }
 
     std::string output() const
     {
-        auto lock = std::lock_guard {bufferMutex};
+        auto lock = Threads::ScopedLock {bufferMutex};
         return outBuffer;
     }
 
     std::string errorOutput() const
     {
-        auto lock = std::lock_guard {bufferMutex};
+        auto lock = Threads::ScopedLock {bufferMutex};
         return errBuffer;
     }
 
@@ -239,92 +391,53 @@ private:
             return;
         }
 
-        SECURITY_ATTRIBUTES inherit {};
-        inherit.nLength = sizeof inherit;
-        inherit.bInheritHandle = TRUE;
+        auto inRead = Windows::UniqueHandle {}, inWrite = Windows::UniqueHandle {};
+        auto outRead = Windows::UniqueHandle {}, outWrite = Windows::UniqueHandle {};
+        auto errRead = Windows::UniqueHandle {}, errWrite = Windows::UniqueHandle {};
 
-        HANDLE inRead = nullptr, inWrite = nullptr;
-        HANDLE outRead = nullptr, outWrite = nullptr;
-        HANDLE errRead = nullptr, errWrite = nullptr;
-
-        if (!CreatePipe(&inRead, &inWrite, &inherit, 0))
+        if (!CreatePipe(inRead.put(), inWrite.put(), nullptr, 0))
             return;
 
-        if (!CreatePipe(&outRead, &outWrite, &inherit, 0))
-        {
-            CloseHandle(inRead);
-            CloseHandle(inWrite);
+        if (!CreatePipe(outRead.put(), outWrite.put(), nullptr, 0))
             return;
-        }
 
-        if (!CreatePipe(&errRead, &errWrite, &inherit, 0))
-        {
-            CloseHandle(inRead);
-            CloseHandle(inWrite);
-            CloseHandle(outRead);
-            CloseHandle(outWrite);
+        // Merged stderr shares the stdout pipe, so there is no error pipe.
+        const auto merge = options.mergeErrorOutput;
+
+        if (!merge && !CreatePipe(errRead.put(), errWrite.put(), nullptr, 0))
             return;
-        }
-
-        // The parent-side ends must not leak into the child.
-        SetHandleInformation(inWrite, HANDLE_FLAG_INHERIT, 0);
-        SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0);
-        SetHandleInformation(errRead, HANDLE_FLAG_INHERIT, 0);
-
-        STARTUPINFOW startup {};
-        startup.cb = sizeof startup;
-        startup.dwFlags = STARTF_USESTDHANDLES;
-        startup.hStdInput = inRead;
-        startup.hStdOutput = outWrite;
-        startup.hStdError = errWrite;
-
-        auto commandLine = buildCommandLine(options.executable, options.arguments);
-        commandLine.push_back(L'\0');
-
-        auto workingDir = Strings::widen(options.workingDirectory);
-        auto environment = buildEnvironmentBlock(options.environment);
 
         PROCESS_INFORMATION info {};
-        auto created = CreateProcessW(
-            nullptr,
-            commandLine.data(),
-            nullptr,
-            nullptr,
-            TRUE,
-            environment.empty() ? 0 : CREATE_UNICODE_ENVIRONMENT,
-            environment.empty() ? nullptr : (LPVOID) environment.data(),
-            workingDir.empty() ? nullptr : workingDir.c_str(),
-            &startup,
-            &info);
+        auto created = createProcessWithStdHandles(
+            options,
+            {inRead.get(), outWrite.get(), merge ? outWrite.get() : errWrite.get()},
+            info);
 
-        CloseHandle(inRead);
-        CloseHandle(outWrite);
-        CloseHandle(errWrite);
+        inRead.reset();
+        outWrite.reset();
+        errWrite.reset();
 
         if (!created)
-        {
-            CloseHandle(inWrite);
-            CloseHandle(outRead);
-            CloseHandle(errRead);
             return;
-        }
 
-        processHandle = info.hProcess;
-        threadHandle = info.hThread;
-        processId = info.dwProcessId;
-        inputWrite = inWrite;
+        adopt(info);
+        inputWrite = std::move(inWrite);
 
-        outReader = std::thread([this, outRead] { drain(outRead, outBuffer); });
-        errReader = std::thread([this, errRead] { drain(errRead, errBuffer); });
+        outReader.start([this, pipe = outRead.release()]
+                        { drain(pipe, outBuffer, onOutput); });
+
+        if (errRead)
+            errReader.start([this, pipe = errRead.release()]
+                            { drain(pipe, errBuffer, nullptr); });
     }
 
     // No pipes: the child writes straight to the launcher's stdio, so a
     // long-running child's output streams instead of buffering unbounded.
-    // The launcher's std handles are duplicated inheritable first — the
-    // ones a harness hands us (pipes, files) often aren't.
+    // The launcher's std handles are duplicated first, so the inherit flag is
+    // set on our copies, not on the handles a harness handed us.
     void launchInheritingStdio(const ProcessOptions& options)
     {
-        HANDLE handles[3] = {};
+        Windows::UniqueHandle handles[3];
         const DWORD channels[3] = {
             STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
 
@@ -332,52 +445,37 @@ private:
         {
             auto original = GetStdHandle(channels[i]);
 
-            if (original != nullptr && original != INVALID_HANDLE_VALUE)
+            if (Windows::UniqueHandle::isValidHandle(original))
                 DuplicateHandle(GetCurrentProcess(),
                                 original,
                                 GetCurrentProcess(),
-                                &handles[i],
+                                handles[i].put(),
                                 0,
-                                TRUE,
+                                FALSE,
                                 DUPLICATE_SAME_ACCESS);
         }
 
-        STARTUPINFOW startup {};
-        startup.cb = sizeof startup;
-        startup.dwFlags = STARTF_USESTDHANDLES;
-        startup.hStdInput = handles[0];
-        startup.hStdOutput = handles[1];
-        startup.hStdError = handles[2];
-
-        auto commandLine = buildCommandLine(options.executable, options.arguments);
-        commandLine.push_back(L'\0');
-
-        auto workingDir = Strings::widen(options.workingDirectory);
-        auto environment = buildEnvironmentBlock(options.environment);
-
         PROCESS_INFORMATION info {};
-        auto created = CreateProcessW(
-            nullptr,
-            commandLine.data(),
-            nullptr,
-            nullptr,
-            TRUE,
-            environment.empty() ? 0 : CREATE_UNICODE_ENVIRONMENT,
-            environment.empty() ? nullptr : (LPVOID) environment.data(),
-            workingDir.empty() ? nullptr : workingDir.c_str(),
-            &startup,
-            &info);
+        auto created = createProcessWithStdHandles(
+            options, {handles[0].get(), handles[1].get(), handles[2].get()}, info);
 
-        for (auto handle: handles)
-            if (handle != nullptr)
-                CloseHandle(handle);
+        for (auto& handle: handles)
+            handle.reset();
 
         if (!created)
             return;
 
-        processHandle = info.hProcess;
-        threadHandle = info.hThread;
+        adopt(info);
+    }
+
+    void adopt(const PROCESS_INFORMATION& info)
+    {
+        processHandle.reset(info.hProcess);
+        threadHandle.reset(info.hThread);
         processId = info.dwProcessId;
+
+        if (killsDescendants)
+            job = startInJobOfItsOwn(info);
     }
 
     void launchDetached(const ProcessOptions& options)
@@ -385,8 +483,7 @@ private:
         STARTUPINFOW startup {};
         startup.cb = sizeof startup;
 
-        auto commandLine = buildCommandLine(options.executable, options.arguments);
-        commandLine.push_back(L'\0');
+        auto commandLine = commandLineFor(options);
 
         auto workingDir = Strings::widen(options.workingDirectory);
         auto environment = buildEnvironmentBlock(options.environment);
@@ -411,51 +508,58 @@ private:
         if (!created)
             return;
 
-        processHandle = info.hProcess;
-        threadHandle = info.hThread;
+        processHandle.reset(info.hProcess);
+        threadHandle.reset(info.hThread);
         processId = info.dwProcessId;
     }
 
-    void drain(HANDLE handle, std::string& dest)
+    void drain(HANDLE handle,
+               std::string& dest,
+               const std::function<void(std::string_view)>& onChunk)
     {
+        const auto pipe = Windows::UniqueHandle {handle};
         char buffer[4096];
         DWORD count = 0;
 
-        while (ReadFile(handle, buffer, sizeof buffer, &count, nullptr) && count > 0)
+        while (ReadFile(pipe.get(), buffer, sizeof buffer, &count, nullptr)
+               && count > 0)
         {
-            auto lock = std::lock_guard {bufferMutex};
+            if (onChunk)
+                onChunk(std::string_view {buffer, (std::size_t) count});
+
+            auto lock = Threads::ScopedLock {bufferMutex};
             dest.append(buffer, count);
         }
-
-        CloseHandle(handle);
     }
 
     void joinReaders()
     {
-        if (outReader.joinable())
-            outReader.join();
-
-        if (errReader.joinable())
-            errReader.join();
+        outReader.join();
+        errReader.join();
     }
 
+    // The blocking wait holds no lock, so isRunning() and requestStop() on
+    // other threads still answer while one thread waits; the status is then
+    // collected under the lock. The handle stays open until the destructor, so
+    // the wait stays valid while the other threads use it.
     bool reap(bool blocking) const
     {
-        auto lock = std::lock_guard {reapMutex};
+        if (blocking && processHandle)
+            WaitForSingleObject(processHandle.get(), INFINITE);
+
+        auto lock = Threads::ScopedLock {reapMutex};
 
         if (reaped)
             return true;
 
-        if (processHandle == nullptr)
+        if (!processHandle)
             return false;
 
-        auto result = WaitForSingleObject(processHandle, blocking ? INFINITE : 0);
-
-        if (result == WAIT_TIMEOUT)
+        if (WaitForSingleObject(processHandle.get(), 0) == WAIT_TIMEOUT)
             return false;
 
         DWORD code = 0;
-        if (GetExitCodeProcess(processHandle, &code))
+        if (GetExitCodeProcess(processHandle.get(), &code))
             exitStatus = code;
 
         reaped = true;
@@ -464,41 +568,32 @@ private:
 
     int exitCode() const
     {
-        auto lock = std::lock_guard {reapMutex};
+        auto lock = Threads::ScopedLock {reapMutex};
         return reaped ? (int) exitStatus : -1;
     }
 
-    void closeHandles()
-    {
-        if (threadHandle != nullptr)
-        {
-            CloseHandle(threadHandle);
-            threadHandle = nullptr;
-        }
-
-        if (processHandle != nullptr)
-        {
-            CloseHandle(processHandle);
-            processHandle = nullptr;
-        }
-    }
-
-    HANDLE processHandle = nullptr;
-    HANDLE threadHandle = nullptr;
+    // Declared in the reverse of the order they close: job, thread, process.
+    Windows::UniqueHandle processHandle;
+    Windows::UniqueHandle threadHandle;
+    Windows::UniqueHandle job;
     DWORD processId = 0;
     const bool detached;
-    HANDLE inputWrite = nullptr;
+    const bool killsDescendants;
+    const bool receivesConsoleBreak;
+    const std::function<void(std::string_view)> onOutput;
+    Windows::UniqueHandle inputWrite;
 
-    std::thread outReader;
-    std::thread errReader;
+    Threads::Thread outReader {{.name = "Process Stdout"}};
+    Threads::Thread errReader {{.name = "Process Stderr"}};
 
-    mutable std::mutex bufferMutex;
+    mutable Threads::Mutex bufferMutex;
     std::string outBuffer;
     std::string errBuffer;
 
-    mutable std::mutex reapMutex;
+    mutable Threads::Mutex reapMutex;
     mutable bool reaped = false;
     mutable DWORD exitStatus = 0;
+    bool waitedFor = false;
 };
 
 Process::Process(ProcessOptions options)
@@ -542,6 +637,10 @@ void Process::terminate()
 void Process::kill()
 {
     impl->kill();
+}
+bool Process::requestStop()
+{
+    return impl->requestStop();
 }
 
 std::string Process::output() const

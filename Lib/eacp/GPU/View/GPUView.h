@@ -2,7 +2,11 @@
 
 #include "../Common.h"
 
-#include <eacp/Graphics/Graphics.h>
+#include <eacp/Core/Utils/Pimpl.h>
+#include <eacp/Graphics/Helpers/DisplayLink.h>
+#include <eacp/Graphics/View/View.h>
+
+#include <functional>
 
 namespace eacp::GPU
 {
@@ -24,12 +28,12 @@ public:
     GPUView();
     ~GPUView() override;
 
-    virtual void render(Frame&) {}
+    virtual void render(Frame&);
 
     // Called once per display refresh while continuous mode is on; the view
     // then redraws via render(). Advance animation state here, scaled by the
     // frame's delta time, so motion stays smooth and rate-independent.
-    virtual void update(Threads::FrameTime) {}
+    virtual void update(Threads::FrameTime);
 
     // The drawable is resized before the subclass answers the new size, and the
     // resize's own frame drawn after it on the backends that draw one -- so a
@@ -59,8 +63,33 @@ public:
     void setStencil(bool enabled);
     bool hasStencil() const;
 
+    // On macOS continuous mode pauses while the view's window is minimised,
+    // ordered out, covered or on a sleeping display, and resumes when it can
+    // be seen again; update() does not run in between.
     void setContinuous(bool continuous);
     bool isContinuous() const;
+
+    // Whether the drawable can be copied out of as well as presented -
+    // Frame::copyDrawable, a window's screenshot. Off by default, because on
+    // Metal it costs the layer's framebufferOnly, which lets the drawable be
+    // kept in a form only the display reads, and on Vulkan a TRANSFER_SRC
+    // usage bit the swapchain is rebuilt with (and that a compositor is free
+    // not to offer, in which case the copy is refused). D3D12's back buffers
+    // copy either way. An off-screen frame's target is always readable.
+    void setReadableDrawable(bool readable);
+    bool hasReadableDrawable() const;
+
+    // Whether the view's alpha reaches what is beneath it, so a pass cleared
+    // to alpha 0 shows the views and windows behind it rather than black. The
+    // colour a pass leaves is premultiplied. Off by default, which is opaque:
+    // the clear colour's alpha is ignored and the view is a solid rectangle.
+    //
+    // A view in a WindowOptions::transparentBackground window is transparent
+    // whatever this says, since that window's alpha already reaches the
+    // desktop. On Windows this is also what lets a view draw over a child
+    // window (a NativeChildSurface) in a top-level Window and still show it.
+    void setTransparent(bool shouldBeTransparent);
+    bool isTransparent() const;
 
     // Caps how often continuous mode renders. The display link still wakes
     // at every refresh, but update()/render() run at most `fps` times a
@@ -121,6 +150,25 @@ public:
     // resources created on the lost device no longer render.
     std::function<void()> onDeviceRestored = [] {};
 
+    // Renders one frame of this view right now, with `draw` in place of
+    // render(): takes the view's next drawable, opens a Frame on it, calls
+    // draw, and presents when draw returns. Returns whether there was a
+    // drawable to render into - false for a view with no size yet, no
+    // swapchain (headless Linux and Windows), or a frame of its own already
+    // open.
+    //
+    // **Callable from inside another view's render()**, which is how one
+    // renderer draws into several windows in one go - bgfx's frame into each
+    // of its swapchains. The frame open on the device is flushed first, so
+    // everything it recorded before the call reaches the queue ahead of this
+    // frame's work, and it carries on recording when this returns, behind it:
+    // what the outer frame drew into a texture before the call, this frame
+    // sees, and what this frame drew, the outer one's later passes see. **No
+    // pass may be open** on the outer frame, the rule Frame::flush states.
+    // The nested frame is presented as it ends, before the outer one, is not
+    // timed, and streams into the outer frame's pools (Device::enterFrame).
+    bool renderFrame(const std::function<void(Frame&)>& draw);
+
 protected:
     // Renders and presents one frame right now, on the caller's (main)
     // thread. For subclasses whose content is driven by an external source
@@ -128,6 +176,11 @@ protected:
     // changes puts it on glass at the next refresh, where waiting to be
     // noticed by a display link tick adds up to a full one.
     void renderNow();
+
+    // The subclass's half of a device restore, called just before
+    // onDeviceRestored: what a view built on this one rebuilds for itself, so
+    // the hook stays free for the app. Windows only, as the restore is.
+    virtual void deviceRestored();
 
 private:
     // Internal: drives the GPU render from the View draw cycle. Subclasses

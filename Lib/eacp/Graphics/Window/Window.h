@@ -4,6 +4,7 @@
 #include "../Primitives/Primitives.h"
 #include "../View/View.h"
 #include "SizeConstraint.h"
+#include "WindowInput.h"
 
 namespace eacp::Graphics
 {
@@ -24,8 +25,29 @@ enum class WindowFlags
     HUDWindow
 };
 
+// The iOS status bar (clock, battery) over the top of a window. Shown, it sits
+// inside the safe area's top inset. Automatic picks its text colour from the
+// system's light or dark appearance; LightText and DarkText fix it, for a
+// window whose own background decides what can be read.
+enum class SystemStatusBar
+{
+    Hidden,
+    Automatic,
+    LightText,
+    DarkText
+};
+
 using ResizeCallback = std::function<void(int width, int height)>;
 using WillResizeCallback = std::function<void(int& width, int& height)>;
+
+// Where an on-screen keyboard is going, as UIKit announces it: how much of the
+// window's bottom it will cover, in points (0 once it is down), and how long
+// the system takes to animate it there.
+struct SoftwareKeyboardChange
+{
+    float coveredHeight = 0.f;
+    double animationSeconds = 0.0;
+};
 
 // Observable window events. Assign a handler to react; all fire on the main
 // thread.
@@ -56,76 +78,50 @@ struct WindowEvents
     // size, nothing needs a position before the window exists: a handler set
     // after construction has still missed nothing.
     std::function<void(Point position)> onMoved = [](auto&&) {};
+
+    // iOS: fires as the on-screen keyboard starts to come up, change height (a
+    // different keyboard, the suggestion bar) or go down, with where it will
+    // end. Laying the content out again over animationSeconds keeps it moving
+    // with the keyboard. Never fires on other platforms.
+    std::function<void(const SoftwareKeyboardChange&)> onSoftwareKeyboardChanged =
+        [](auto&&) {};
+
+    // The raw key, mouse and focus stream, for input layers beside the view
+    // tree (see WindowInput.h). Framework-owned: the platform reports into it
+    // whatever the handlers above are set to.
+    WindowInputTap input;
 };
 
 struct WindowOptions
 {
-    WindowOptions()
-    {
-        flags.add({WindowFlags::Titled,
-                   WindowFlags::Closable,
-                   WindowFlags::Miniaturizable,
-                   WindowFlags::Resizable});
-    }
+    WindowOptions();
+    WindowOptions(const WindowOptions&);
+    WindowOptions(WindowOptions&&) noexcept;
+    WindowOptions& operator=(const WindowOptions&);
+    WindowOptions& operator=(WindowOptions&&) noexcept;
+    ~WindowOptions();
 
-    Callback effectiveOnQuit() const
-    {
-        if (onQuit)
-            return onQuit;
-        return isPrimary ? Callback {[] { Apps::quit(); }} : Callback {[] {}};
-    }
-
-    bool effectiveAllowsFullScreen() const
-    {
-        return allowsFullScreen.value_or(!hasAspectRatio());
-    }
+    Callback effectiveOnQuit() const;
+    bool effectiveAllowsFullScreen() const;
 
     // Whether aspectRatio carries a ratio worth enforcing - both sides have to
     // be positive for it to describe a shape at all.
-    bool hasAspectRatio() const
-    {
-        return aspectRatio && aspectRatio->x > 0.f && aspectRatio->y > 0.f;
-    }
+    bool hasAspectRatio() const;
 
     // The one rule the platforms enforce: onWillResize, then sizeConstraint,
     // then aspectRatio - the lock last, so the shape the window ends up with
     // is the locked one however the callbacks moved the size around.
-    SizeConstraint effectiveSizeConstraint() const
-    {
-        auto willResize = onWillResize;
-        auto custom = sizeConstraint;
-        auto lock = AspectRatioLock {aspectRatio.value_or(Point {})};
-
-        return [willResize, custom, lock](const ResizeRequest& request)
-        {
-            auto width = (int) request.size.x;
-            auto height = (int) request.size.y;
-            willResize(width, height);
-
-            auto size = custom({{(float) width, (float) height}, request.axis});
-            return lock({size, request.axis});
-        };
-    }
+    SizeConstraint effectiveSizeConstraint() const;
 
     // The content size the window opens at: width/height put through the
     // rule, so a window is never made in a shape it would refuse to be
     // dragged into. Width wins where the two disagree.
-    Point effectiveInitialSize() const
-    {
-        return effectiveSizeConstraint()(
-            {{(float) width, (float) height}, ResizeAxis::Both});
-    }
+    Point effectiveInitialSize() const;
 
     // The content size a programmatic resize (Window::setSize) lands on:
     // floored at minWidth/minHeight, as a drag is before the rule sees it,
     // then through the rule as a corner resize.
-    Point effectiveSize(Point size) const
-    {
-        auto floored = Point {std::max(size.x, (float) minWidth),
-                              std::max(size.y, (float) minHeight)};
-
-        return effectiveSizeConstraint()({floored, ResizeAxis::Both});
-    }
+    Point effectiveSize(Point size) const;
 
     // When the user closes the window. If left empty, falls back to
     // Apps::quit when isPrimary is true, or a no-op otherwise.
@@ -171,7 +167,12 @@ struct WindowOptions
     //
     // Fullscreen and maximise give a constrained window the largest size the
     // rule allows on that display, centred: macOS and the Wayland compositor
-    // letterbox the rest in black, Windows leaves it to the desktop.
+    // letterbox the rest in black, Windows leaves it to the desktop. Wayland
+    // has no letterbox for a maximise, whose size a window must take exactly,
+    // so there a constrained window stays a window: toggleMaximize asks for
+    // nothing when aspectRatio is set or the window does not resize, and a
+    // maximise the compositor starts itself is turned down whenever the rule
+    // would change the size it gives.
     SizeConstraint sizeConstraint = [](const ResizeRequest& request)
     { return request.size; };
 
@@ -241,9 +242,11 @@ struct WindowOptions
     // makes no such statement - a bordered lock has its own layout, and
     // lockedArea letterboxes - so it leaves fullscreen on.
     //
-    // macOS only: Windows has no OS-level fullscreen mode for a window (an
-    // app that wants one builds it from a borderless monitor-sized window),
-    // and its maximise path honours the constraint on its own. No-op on iOS.
+    // macOS only: Windows has no OS-level fullscreen mode for a window (what
+    // Window::setFullScreen builds there is a borderless monitor-sized one,
+    // which only the app asks for), and its maximise path honours the
+    // constraint on its own. No-op on iOS. Window::setFullScreen honours it
+    // on macOS too, where it is the same system full screen.
     std::optional<bool> allowsFullScreen;
 
     // Keeps the window above normal windows (macOS NSFloatingWindowLevel,
@@ -296,6 +299,10 @@ struct WindowOptions
     // visible shape. Windows 11 rounds via DWM at the system radius — the
     // value is ignored there; earlier Windows stays square.
     std::optional<float> cornerRadius;
+
+    // iOS only; see SystemStatusBar. Hidden by default, as a game or a
+    // full-screen canvas wants.
+    SystemStatusBar statusBar = SystemStatusBar::Hidden;
 
     EA::Vector<WindowFlags> flags;
 };
@@ -391,8 +398,31 @@ public:
 
     // Maximizes (macOS zoom, Windows SW_MAXIMIZE), or restores the previous
     // frame when already maximized — the standard caption-button toggle.
-    // No-op under headless and on iOS.
+    // No-op under headless and on iOS, and on Wayland for a window whose size
+    // a maximise would break (see sizeConstraint).
     void toggleMaximize();
+
+    // Takes the window full screen, or brings it back to the window it was -
+    // the app's own switch, for a game's settings or a video's button, with
+    // isFullScreen to read it back (and to remember between launches).
+    //
+    // Each platform's own idea of full screen: macOS's (a Space of the
+    // window's own, as the green button gives it), the Wayland compositor's
+    // or the X11 window manager's, and on Windows - which has no such mode -
+    // the frame taken off and the window laid over the whole of its monitor,
+    // taskbar included. Leaving puts the frame, the size and the place back.
+    //
+    // A request, not an order, on every platform but Windows: the switch
+    // happens when the system gets round to it, and isFullScreen reports the
+    // window's state, not the request, so it changes when the window does.
+    // Where nobody grants it - an X11 server with no window manager, a macOS
+    // window with allowsFullScreen off - the window stays a window. A
+    // constrained window gets the largest size its rule allows, as a
+    // maximise does (see sizeConstraint). Setting a size while full screen
+    // does nothing. No-op under headless; on iOS and Android the window
+    // always fills the screen.
+    void setFullScreen(bool shouldBeFullScreen);
+    bool isFullScreen() const;
 
     // Mouse lock for relative-motion input (FPS-style mouse look). While
     // locked the cursor is hidden and pinned in place, and mouse movement
@@ -424,18 +454,9 @@ private:
     // window then reports no window instead of a dangling one.
     struct ContentViewLink
     {
-        ~ContentViewLink() { attach(nullptr, nullptr); }
+        ~ContentViewLink();
 
-        void attach(View* view, Window* window)
-        {
-            if (contentView != nullptr)
-                contentView->ownerWindow = nullptr;
-
-            contentView = view;
-
-            if (contentView != nullptr)
-                contentView->ownerWindow = window;
-        }
+        void attach(View* view, Window* window);
 
         View* contentView = nullptr;
     };

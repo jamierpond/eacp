@@ -2,10 +2,10 @@
 
 #include "Decoder.h"
 
-#include <condition_variable>
+#include <eacp/Core/Threads/Mutex.h>
+#include <eacp/Core/Threads/Thread.h>
+
 #include <deque>
-#include <mutex>
-#include <thread>
 
 namespace eacp::Video
 {
@@ -75,7 +75,7 @@ public:
     void close();
     bool isOpen() const;
 
-    const VideoInfo& info() const { return videoInfo; }
+    constexpr const VideoInfo& info() const { return videoInfo; }
 
     // The frame that belongs on screen at `seconds`: the newest queued frame
     // that has already started by then. Frames older than that are dropped —
@@ -171,9 +171,9 @@ private:
     VideoFrame current;
 
     std::deque<VideoFrame> queue;
-    mutable std::mutex mutex;
-    std::condition_variable spaceAvailable; // decode thread waits on this
-    std::condition_variable frameAvailable; // waitForFrameAt waits on this
+    mutable Threads::Mutex mutex;
+    Threads::ConditionVariable spaceAvailable; // decode thread waits on this
+    Threads::ConditionVariable frameAvailable; // waitForFrameAt waits on this
 
     std::uint64_t framesDecoded = 0;
     std::uint64_t framesSkipped = 0;
@@ -184,9 +184,9 @@ private:
     std::optional<double> pendingSeek;
     SeekMode pendingSeekMode = SeekMode::Accurate;
 
-    std::mutex callbackMutex;
+    Threads::Mutex callbackMutex;
     Callback frameReady = [] {};
 
-    std::thread decodeThread;
+    Threads::Thread decodeThread;
 };
 } // namespace eacp::Video

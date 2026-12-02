@@ -2,11 +2,18 @@ add_library(eacp-graphics STATIC)
 
 target_sources(eacp-graphics PRIVATE
         Helpers/DisplayLink.cpp
+        Helpers/FramePacer.cpp
         Image/Image.cpp
         Image/ImageOps.cpp
+        Input/GameInput.cpp
+        Input/GameInputQueue.cpp
+        Input/HidKeyCodes.cpp
         Layers/Layer.cpp
         Menu/Menu.cpp
         Menu/MenuCommands.cpp
+        View/Magnify.cpp
+        View/MouseCursor.cpp
+        Primitives/FontOptions.cpp
         Primitives/Primitives.cpp
         View/View.cpp
         Window/SizeConstraint.cpp
@@ -22,11 +29,16 @@ if (EACP_HAS_CONTEXT)
             Widgets/TextInput.cpp)
 endif ()
 
-# The image hot loops (resizeBilinear / warpAffineInverse / mirroredCrop) now all
-# live in eacp-simd, which is always built -O3 -- so ImageOps.cpp holds only thin
+# The image hot loops (resizeBilinear / warpAffineInverse / mirroredCrop) all
+# live in ESIMD, which is always built -O3 -- so ImageOps.cpp holds only thin
 # wrappers and needs no per-source optimization flag here. (The old per-config
 # per-source -O2 also broke the Xcode generator, which the iOS build uses.)
-target_link_libraries(eacp-graphics PUBLIC eacp-core eacp-simd)
+target_link_libraries(eacp-graphics PUBLIC eacp-core ESIMD)
+
+# Only Windows has shared devices whose release at unload hangs the host.
+if (NOT WIN32)
+    target_sources(eacp-graphics PRIVATE Graphics/SharedDevices-Default.cpp)
+endif ()
 
 # PUBLIC so the capability is a compile-time fact for every consumer, not just
 # a CMake variable: Graphics.h leaves the 2D-tier headers out where there is no
@@ -40,6 +52,7 @@ if (APPLE)
             Graphics/GraphicsContextImpl.mm
             Helpers/SystemAppearance-Apple.mm
             Image/Image-Apple.mm
+            Input/GameInput-Apple.mm
             Layers/Layer.mm
             Layers/ShapeLayer.mm
             Layers/TextLayer.mm
@@ -53,6 +66,7 @@ if (APPLE)
             "-framework CoreGraphics"
             "-framework CoreText"
             "-framework CoreVideo"
+            "-framework GameController"
             "-framework ImageIO")
 
     if (IOS)
@@ -64,6 +78,7 @@ if (APPLE)
                 Tray/TrayIcon-iOS.mm
                 View/View-iOS.mm
                 Window/Display-iOS.mm
+                Window/EmbeddedView-iOS.mm
                 Window/Window-iOS.mm)
         target_link_libraries(eacp-graphics PRIVATE
                 "-framework UIKit"
@@ -77,9 +92,14 @@ if (APPLE)
                 Menu/AppKitMenu.mm
                 Menu/Menu-macOS.mm
                 Tray/TrayIcon-macOS.mm
+                View/FileDragOut-macOS.mm
                 View/View-macOS.mm
                 Window/Display-macOS.mm
                 Window/EmbeddedView-macOS.mm
+                Window/KeyForwarding.cpp
+                Window/KeyForwarding-macOS.mm
+                Window/KeyGrab-macOS.mm
+                Window/NativeChildSurface.cpp
                 Window/NativeChildSurface-macOS.mm
                 Window/Window-macOS.mm)
         target_link_libraries(eacp-graphics PRIVATE
@@ -95,7 +115,9 @@ elseif (WIN32)
             Helpers/ImageConversion-Windows.cpp
             HotKey/GlobalHotKey-Windows.cpp
             Image/Image-Windows.cpp
+            Input/GameInput-Windows.cpp
             Layers/Layer-Windows.cpp
+            Layers/NativeLayer-Windows.cpp
             Layers/ShapeLayer-Windows.cpp
             Layers/TextLayer-Windows.cpp
             Menu/Menu-Windows.cpp
@@ -104,12 +126,18 @@ elseif (WIN32)
             Primitives/Path-Windows.cpp
             Primitives/TextMetrics-Windows.cpp
             Tray/TrayIcon-Windows.cpp
+            View/FileDragOut-Windows.cpp
             View/View-Windows.cpp
             Window/CompositionHostWindow-Windows.cpp
             Window/Display-Windows.cpp
             Window/EmbeddedView-Windows.cpp
+            Window/KeyForwarding.cpp
+            Window/KeyForwarding-Windows.cpp
+            Window/KeyGrab-Windows.cpp
+            Window/NativeChildSurface.cpp
             Window/NativeChildSurface-Windows.cpp
-            Window/Window-Windows.cpp)
+            Window/Window-Windows.cpp
+            Window/WindowGeometry-Windows.cpp)
 
     target_link_libraries(eacp-graphics PUBLIC eacp-core PRIVATE
             d2d1
@@ -122,30 +150,91 @@ elseif (WIN32)
             ole32
             shell32
             windowscodecs)
+elseif (ANDROID)
+    target_sources(eacp-graphics PRIVATE
+            Graphics/Keyboard-Android.cpp
+            Helpers/DisplayLink-Android.cpp
+            Helpers/SystemAppearance-Android.cpp
+            HotKey/GlobalHotKey-Linux.cpp
+            Image/Image-Android.cpp
+            Input/GameInput-Default.cpp
+            Layers/Layer-Linux.cpp
+            Menu/Menu-Android.cpp
+            Primitives/Path-Linux.cpp
+            Tray/TrayIcon-Linux.cpp
+            View/AndroidViewSurface-Android.cpp
+            View/View-Linux.cpp
+            Window/AndroidEnvironment-Android.cpp
+            Window/AndroidMain-Android.c
+            Window/Display-Android.cpp
+            Window/LinuxWindowSurface-Linux.cpp
+            Window/Window-Android.cpp)
+
+    # The glue is the NDK's own source, not clean under eacp's warning set.
+    set(eacp_android_glue_dir
+            "${ANDROID_NDK}/sources/android/native_app_glue")
+    target_sources(eacp-graphics PRIVATE
+            "${eacp_android_glue_dir}/android_native_app_glue.c")
+    set_source_files_properties(
+            "${eacp_android_glue_dir}/android_native_app_glue.c"
+            PROPERTIES COMPILE_OPTIONS "-w")
+    target_include_directories(eacp-graphics SYSTEM PUBLIC "${eacp_android_glue_dir}")
+
+    # The app is a shared library NativeActivity loads: its entry point must
+    # survive the link even though nothing in the library calls it.
+    target_link_libraries(eacp-graphics PUBLIC android log PRIVATE jnigraphics)
+    target_link_options(eacp-graphics INTERFACE "-u" "ANativeActivity_onCreate")
 elseif (UNIX)
-    # Wayland, plus stubs for what needs a codec or a desktop environment.
-    # Path is the exception, recording geometry rather than pixels.
+    # Wayland and X11 side by side, plus stubs for what needs a desktop
+    # environment. Path is the exception, recording geometry rather than
+    # pixels.
     target_sources(eacp-graphics PRIVATE
             Graphics/Keyboard-Linux.cpp
             Helpers/DisplayLink-Linux.cpp
             Helpers/SystemAppearance-Linux.cpp
             HotKey/GlobalHotKey-Linux.cpp
             Image/Image-Linux.cpp
+            Input/EvdevGamepad-Linux.cpp
+            Input/GameInput-Linux.cpp
             Layers/Layer-Linux.cpp
             Menu/Menu-Linux.cpp
             Primitives/Path-Linux.cpp
             Tray/TrayIcon-Linux.cpp
             View/View-Linux.cpp
+            View/WaylandViewSurface-Linux.cpp
+            View/X11ViewSurface-Linux.cpp
             Window/Display-Linux.cpp
+            Window/EmbeddedView-Linux.cpp
+            Window/HeadlessWindow-Linux.cpp
+            Window/LinuxInput-Linux.cpp
+            Window/LinuxWindowNative-Linux.cpp
+            Window/LinuxWindowSurface-Linux.cpp
+            Window/LinuxWindowSystem-Linux.cpp
+            Window/NativeChildSurface.cpp
+            Window/NativeChildSurface-Linux.cpp
             Window/WaylandClipboard-Linux.cpp
             Window/WaylandDisplay-Linux.cpp
             Window/WaylandInput-Linux.cpp
-            Window/Window-Linux.cpp)
+            Window/WaylandWindow-Linux.cpp
+            Window/Window-Linux.cpp
+            Window/X11Clipboard-Linux.cpp
+            Window/X11Connection-Linux.cpp
+            Window/X11Input-Linux.cpp
+            Window/X11Window-Linux.cpp)
 
-    # PRIVATE: nothing above eacp-graphics ever sees a Wayland header. The GPU
-    # module reaches the surface through the pointers in View/View-Linux.h.
+    # PRIVATE: nothing above eacp-graphics ever sees a Wayland or an xcb
+    # header. The GPU module reaches the surface through the
+    # NativeSurfaceHandle in View/View-Linux.h.
     include(FindWayland)
-    target_link_libraries(eacp-graphics PRIVATE eacp-wayland)
+    include(FindX11Backend)
+    target_link_libraries(eacp-graphics PRIVATE eacp-wayland eacp-x11)
+
+    # The PNG/JPEG codec: stb's implementations are compiled in Image-Linux.cpp
+    # alone, so it stays out of the unity batches.
+    include(FindStb)
+    target_link_libraries(eacp-graphics PRIVATE eacp-stb)
+    set_source_files_properties(Image/Image-Linux.cpp
+            PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 endif ()
 
 set_default_target_setting(eacp-graphics)

@@ -1,0 +1,669 @@
+# Building
+
+eacp uses CMake (3.31+) and a C++20 toolchain. The top-level `README.md` has
+the two commands a build needs; this page is everything behind them: the
+dependencies, every option, the capability variables that decide which
+modules a platform gets, the pieces that build everywhere, and how CI runs.
+
+After cloning, run `git config core.hooksPath .githooks` once. It turns on
+the repository's two hooks: `pre-commit` refuses a commit whose author or
+committer names Claude or Anthropic, and `commit-msg` refuses a message with a
+`Co-Authored-By` trailer for either, an `@anthropic.com` address or a
+"Generated with Claude" line.
+
+## Dependencies
+
+Dependencies are fetched by [CPM](https://github.com/cpm-cmake/CPM.cmake) at
+configure time — `ea_data_structures`, `Miro`, `ResEmbed`,
+[`ESIMD`](https://github.com/eyalamirmusic/ESIMD) (the SIMD kernels behind
+`Graphics`' image operations and the camera frame conversion, a library of its
+own so other projects can take it without eacp; `CMake/FindESIMD.cmake`, the
+`ESIMD` target, `-DCPM_ESIMD_SOURCE=$HOME/Code/ESIMD` for a local checkout) and,
+behind `EACP_BUILD_SPIRV` and so on Linux only by default, `glslang`. A Linux build
+adds `Vulkan-Headers`, `volk` and `VulkanMemoryAllocator`
+(`CMake/FindVulkanBackend.cmake`, one `eacp-vulkan` target, fetched on no
+other platform), `stb` for the PNG/JPEG codec (`CMake/FindStb.cmake`, headers
+only), libcurl for the HTTP client, and three pkg-config groups
+found against the machine's own libraries: the Wayland client library,
+`wayland-protocols` with `wayland-scanner`, xkbcommon and libdecor
+(`CMake/FindWayland.cmake`); xcb with `xcb-xkb`, `xkbcommon-x11`,
+`xcb-randr`, `xcb-xfixes`, `xcb-cursor`, `xcb-icccm` and `xcb-xinput` for the
+X11 backend (`CMake/FindX11Backend.cmake`); and FreeType, HarfBuzz and
+fontconfig for the glyph rasterizer (`CMake/FindLinuxText.cmake`). Nothing
+links `libvulkan`: `volkInitialize()` opens it by name at runtime, so a
+machine with no driver builds the same binary and reports `Device::isValid()`
+false. The package names are in [Linux.md](Linux.md). An Android build
+fetches nothing more and needs no libcurl: its HTTP and WebSocket clients are
+Java's own, reached through JNI.
+
+Two dependencies are carried in the tree instead. One is `ThirdParty/miniz`,
+the amalgamated miniz 3.1.2 pair beside its MIT license, built as its own C
+target so it never joins a unity build and its warnings are silenced. Only
+`eacp-core` links it, PRIVATE, and only `Utils/Zip.cpp` includes its header,
+so the whole of it is reached through `eacp::Zip`. To update it, replace the
+files under `ThirdParty/miniz` and the version in its README.
+
+The other, `ThirdParty/fmt`, is carried the same way: fmt 12.2.0's
+`include/fmt` headers and `src/format.cc` alone, unmodified, beside its MIT
+license, built as its own static C++ target with its warnings silenced. Only
+`eacp-core` links it, PRIVATE, so no eacp header may include it, and only
+`Utils/Format.cpp` does, behind `eacp::Strings::format`. fmt's `base.h`
+requires `/utf-8` on MSVC of every translation unit that includes it, so the
+fmt target sets the flag PRIVATE on its own `format.cc` and `eacp-core` sets it
+on `Format.cpp` alone. To update it, replace those files and the version in
+its README.
+
+## Options
+
+- `EACP_UNITY_BUILD` (default `OFF`) — compiles eacp libraries as CMake unity
+  builds, which is markedly faster for a cold full-project build. It is off by
+  default because a unity build collapses per-file entries in
+  `compile_commands.json`, which is what language servers read. Pass
+  `-DEACP_UNITY_BUILD=OFF` explicitly when reconfiguring a build directory
+  that may have cached `ON`.
+
+- `EACP_UNITY_BUILD_TESTS` (default `OFF`) — compiles the test executables
+  under `Tests/` as unity builds. The tests are many small sources that each
+  parse the same headers, so this is where unity pays most: a clean build of
+  the tests dropped from 253 s to 76 s of CPU time when measured, about 2.4
+  times faster on the wall clock, while an incremental edit to one test source
+  costs 0.4 s more. It is off by default for the same `compile_commands.json`
+  reason as `EACP_UNITY_BUILD`, and `EACP_CI_BUILD` forces it on.
+
+  A unity batch is one translation unit, so every file-local name in a test
+  source — the helpers in its anonymous namespace, its `using` aliases and its
+  `t…` registrations — must be unique within its target, not just within its
+  file. Helpers several sources share live in the directory's `Common.h` or a
+  header beside it; a source whose own helpers would collide wraps its body in
+  a namespace named after the file (`namespace MipmapTests { ... }`), with any
+  `EACP_SHADER_VALUE` closing the namespace around it and naming the type
+  qualified. The platform-only sources (`-Linux`, `-Windows`, `-Android`,
+  `-iOS`) are unity-built only on their own lanes, so a collision there shows
+  up in CI rather than locally. A batch size of 0 puts each target in a single
+  translation unit and shows every collision at once:
+
+  ```bash
+  cmake -G Ninja -B build-unity -DCMAKE_BUILD_TYPE=Debug -DEACP_UNITY_BUILD=OFF \
+        -DEACP_UNITY_BUILD_TESTS=ON -DCMAKE_UNITY_BUILD_BATCH_SIZE=0
+  ```
+
+- `EACP_BUILD_GRAPHICS` (default `ON`) — builds the whole drawing half. Turn it
+  off to build only the portable modules, on any platform. It is the only
+  switch that leaves the Linux backend out; there is no Linux-specific one.
+
+- `EACP_BUILD_WEBVIEW` (default `ON`) — builds the native `WebView` module
+  where the platform has one. On Linux that is a WebKit found by pkg-config:
+  WebKitGTK 4.1 (`CMake/FindWebKitGTK.cmake`, `webkit2gtk-4.1` 2.40 or later;
+  `libwebkit2gtk-4.1-dev` on Debian/Ubuntu, `webkit2gtk4.1-devel` on Fedora)
+  or WPE WebKit 2.0 (`CMake/FindWPE.cmake`, `wpe-webkit-2.0` 2.50 or later and
+  `wpe-platform-2.0`; `libwpewebkit-2.0-dev`, Debian only). Where neither is
+  found the module is left out with a `STATUS` line rather than failing the
+  configure.
+
+- `EACP_LINUX_WEBVIEW_BACKEND` (default `auto`) — which of the two the Linux
+  `WebView` runs on: `gtk` (WebKitGTK 4.1 in the `eacp-webkit-helper`
+  process, embedded over XEmbed into an X11 window), `wpe` (WPE WebKit in
+  process, presented through a child `GPUView`), or `auto`, which takes `gtk`
+  where `webkit2gtk-4.1` is found and `wpe` otherwise. The choice is the
+  `EACP_LINUX_WEBVIEW` variable and a `STATUS` line. Wherever WebKitGTK is
+  installed the helper and the GTK engine are built, whichever backend
+  `eacp-webview` uses; the engine protocol (`eacp-webkit-protocol`) is built
+  on every Linux build. [Linux.md](Linux.md), "WebView", is the account.
+
+- `EACP_REQUIRE_WEBVIEW` (default `OFF`) — makes a missing web runtime fatal
+  instead, for a build that must have the WebView. Only Linux can miss one.
+  The `Dockerfile` (Ubuntu 24.04) has WebKitGTK 4.1 installed;
+  `Dockerfile.webview` is a Debian image with WPE WebKit, the place to build
+  and test the WPE backend (Ubuntu ships no WPE WebKit 2.0).
+
+- The Vite example apps under `Apps/WebView` (`WebViewEmbed`,
+  `WebViewReactAnim`, `WebViewTodo`, `WebViewSubApi`, `WebViewSubApiReact`,
+  `WebViewToggle`) build their pages with node, and are added only where
+  `node` is on the `PATH`; without it configure skips them with a `STATUS`
+  line. `WebViewToggle` also needs `EACP_HAS_CONTEXT`, since its toolbar is
+  drawn through a `Context`, so Linux leaves it out.
+
+- `EACP_CI_BUILD` (default `OFF`) — the single switch that reproduces CI's
+  exact configuration locally. It forces `EACP_UNITY_BUILD`,
+  `EACP_UNITY_BUILD_TESTS`, `MIRO_UNITY_BUILD` and `ESIMD_UNITY_BUILD` on.
+  Because it turns unity on, it is for reproducing CI, not for LSP-backed
+  development.
+
+  ```bash
+  cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DEACP_CI_BUILD=ON
+  ```
+
+- `EACP_PCH` (default `OFF`) — shares one precompiled header, the STL,
+  across every eacp target, which is worth roughly a third of the compile
+  time of a typical translation unit. It holds no eacp header on purpose, but
+  editing `CMake/Pch.h` still rebuilds the project, so it is off for normal
+  work; CI leaves it off too, since its compiler cache (below) cannot cache
+  MSVC's precompiled headers and a cache hit saves the whole compile where the
+  image saved a third. `<windows.h>` is deliberately not in it: CMake builds a PCH
+  with `/FI`, so the payload is force-included into every translation unit,
+  and windows.h brings two dozen macros with it — `near` and `far` among them,
+  which collide with ordinary member names. Measured, it saves a portable TU
+  nothing and costs the `*-Windows.cpp` TUs that do want it a flat ~68 ms
+  each to parse it through `WinInclude.h` instead.
+
+- `EACP_BUILD_SPIRV` (default `ON` on Linux, `OFF` elsewhere) — builds
+  `eacp-spirv`, glslang wrapped as a GLSL-to-SPIR-V compiler (a shallow
+  ~75 MB checkout, about 5 s of build on a laptop, a minute on a 4-core CI
+  runner). It is on where the Vulkan backend ships it and off on macOS and
+  Windows, whose backends compile their own dialects; passing `ON` there
+  builds the compiler and turns the GLSL compile checks in `GPUCodegenTests`,
+  `GPUTests` and `UITests` back on, which is how to check the emitter on a
+  Mac. Consumers test `if (TARGET eacp-spirv)`. Passing `OFF` on Linux is
+  only meaningful together with `-DEACP_BUILD_GRAPHICS=OFF`: the Vulkan
+  backend has no shader compiler in the OS, so a Linux graphics build without
+  it stops at configure time and says so.
+
+- `EACP_WEBVIEW_DEV` (default `OFF`) — skips the Vite production build and
+  resource embedding for webview apps. The UI is served from the Vite dev
+  server instead (`npm run dev` in the app's `web/` dir); the runtime already
+  prefers a reachable dev server (`Options::Embedded::preferDevServer`).
+  Schema codegen still emits TS into `web/src/generated` on every app build.
+
+- `EACP_HOT_RELOAD` (default `OFF`) — dev or static mode for every app wired
+  with `eacp_add_hot_reload(<app> <library> [SOURCES <files...>]
+  [HOT_RELOAD <bool>])` that names no mode of its own (or an empty one). The
+  call creates
+  `<library>`, configured afterwards like any target: a static library linked
+  into the app in static mode, a module the app loads in dev mode. An app's
+  `HOT_RELOAD` wins over the option either way, and both in-tree examples
+  pass `ON`. iOS and Android are always static. Windows dev mode needs a
+  Ninja generator, `cl` or clang-cl, x64 or ARM64 and the DLL C runtime
+  (`/MD`); any other Windows build directory is static, and the configure
+  line says why. It links the app with an export list of its own objects and
+  every static library in its closure (`eacp_add_export_list`,
+  `Lib/eacp/ExportList/README.md`), and turns link-time optimisation off for
+  that closure in the whole build directory, so in a configuration that has
+  it (Release) only `-DEACP_HOT_RELOAD=ON` gives dev mode; an app's own
+  `HOT_RELOAD ON` leaves Release static and optimised. A configure prints
+  `<app>: hot reload ON/OFF`. What each mode builds, the module rules and
+  `Plugins::Reloadable` are in [HotReload.md](HotReload.md).
+
+- `EACP_PRECOMPILE_SHADERS` (default `ON`) — compiles the shaders of every app
+  wired with `eacp_add_precompiled_shaders` (`CMake/PrecompiledShaders.cmake`)
+  at build time and embeds the blobs, which each `ShaderLibrary` loads instead
+  of compiling its source. `OFF` leaves those apps compiling at run time, as
+  does a cross-compile (iOS, Android) for now and a host that can compile none
+  of the requested backends. An app gets its platform's own backend — `metal`
+  on Apple, `dxbc` on Windows, `spirv` on Linux — unless its call names
+  `BACKENDS`, and `EACP_PRECOMPILE_SHADER_BACKENDS` (default empty) overrides
+  every call, so `-DEACP_PRECOMPILE_SHADER_BACKENDS=spirv` with
+  `-DEACP_BUILD_SPIRV=ON` exercises the SPIR-V path on a Mac. A backend the
+  host cannot compile is dropped with a `STATUS` line: Metal needs Xcode's
+  Metal Toolchain component (`xcodebuild -downloadComponent MetalToolchain`),
+  probed once per build directory as the cached `EACP_METAL_TOOLCHAIN_FOUND`
+  (`-U` it after installing); DXBC needs a Windows host and SPIR-V
+  `eacp-spirv`. A configure prints `<app>: precompiled shaders (<backends>)`
+  or why there are none. The helper and the blob names are in
+  [Lib/eacp/GPU/README.md](../Lib/eacp/GPU/README.md), "Compiling shaders at
+  build time".
+
+- `EACP_PRECOMPILE_DXIL` (default `ON`) — wherever DXBC is precompiled, also
+  precompiles DXIL with DXC for Shader Model 6.0 devices and embeds both; each
+  device loads the one it runs (a Shader Model 6.0 device DXIL, unless the app
+  prefers DXBC at run time), so an app needs no DXC on the user's machine.
+  The build's DXC is `EACP_DXC_DIRECTORY` (default empty: the folder holding
+  `dxcompiler.dll`) or the pinned release, downloaded once at configure time
+  into `CPM_SOURCE_CACHE` or `<build>/_deps/eacp-dxc`; a configure that cannot
+  get it fails and says to set `EACP_DXC_DIRECTORY` or turn this `OFF`.
+  `EACP_PRECOMPILE_FXC_OPTIMIZATION` (default `default`; `skip`, `0`..`3`) is
+  the level FXC compiles the precompiled DXBC at, independent of the run-time
+  level.
+
+- `EACP_VERBOSE_CONFIGURE` (default `OFF`) — prints the configure detail a
+  clean configure leaves out: the FetchContent population of the
+  `DOWNLOAD_ONLY` Vulkan sources, the pkg-config and `find_package` probes
+  and the `check_*` results under them. CPM's own line per package prints
+  either way. `CMake/ConfigureLog.cmake` is the whole of it. Warnings and
+  errors sit above the log level, so nothing this hides is something that
+  went wrong.
+
+- `EACP_HIDDEN_VISIBILITY` (default `ON`) — compiles eacp with hidden symbol
+  visibility.
+
+- `EACP_ENABLE_TESTS` and `EACP_ENABLE_EXAMPLES` (default on when eacp is
+  the top-level project) — build `Tests/` and `Apps/`. A project consuming
+  eacp through CPM gets neither unless it asks.
+
+## Android
+
+`-DCMAKE_SYSTEM_NAME=Android` configures with the NDK
+`EACP_ANDROID_NDK_VERSION` locks to, else the one `$ANDROID_NDK_HOME` (or
+`$ANDROID_NDK_ROOT`, `$ANDROID_NDK`) names, else the newest NDK in Android
+Studio's SDK or `$ANDROID_HOME` (`CMake/AndroidToolchain.cmake`), for
+`arm64-v8a` at `EACP_ANDROID_MIN_SDK` unless `-DANDROID_ABI` or
+`-DANDROID_PLATFORM` say otherwise. An explicit `-DCMAKE_TOOLCHAIN_FILE` is used as given. The NDK is installed with Studio's
+SDK Manager; eacp installs nothing.
+
+The configure writes an Android Studio project, which is how an app is built,
+installed, run, debugged, signed and bundled for Google Play. The project is a
+Gradle one with one module per `eacp_add_app`, whose `externalNativeBuild`
+runs this `CMakeLists.txt` for that one target per ABI, given every
+non-internal `EACP_*` and `CPM_*` cache variable of the generating configure
+plus `CPM_SOURCE_CACHE`, so a module builds with the same options. It builds
+the same sources too, and clones none of them:
+`<build>/AndroidStudio/eacp-sources.cmake`, included at the top of every
+module's configure, sets `CPM_<name>_SOURCE` to the source CPM recorded for
+each package the generating configure fetched. A package the module was given
+its own `CPM_<name>_SOURCE` for keeps it, and one whose recorded source is gone
+by then is fetched as usual. The SDK is found once — `$ANDROID_HOME`,
+`$ANDROID_SDK_ROOT`, else
+Studio's default location — and the toolchain and the project use the same
+one. `CMake/Android.cmake` writes it from the
+templates and the Gradle wrapper in `CMake/Android/`.
+
+- `EACP_ANDROID_STUDIO` (default `ON`) — write the project.
+- `EACP_ANDROID_STUDIO_DIR` (default `<build>/AndroidStudio`) — where.
+- `EACP_ANDROID_ABIS` (default `arm64-v8a;x86_64`) — the ABIs its modules
+  build; the second is the emulator on an Intel host.
+- `EACP_ANDROID_CLEARTEXT_TRAFFIC` (default `OFF`) — the manifest's
+  `usesCleartextTraffic`, which decides whether `http://` and `ws://` reach
+  any host, loopback included. Every manifest asks for `INTERNET` either way;
+  an app asks for more with `eacp_add_app`'s `PERMISSIONS` (`CAMERA` is
+  `android.permission.CAMERA`, a name with a dot is taken as it is), and
+  `CAMERA` adds an optional `android.hardware.camera.any` feature beside it.
+  A dangerous permission is still asked for at run time, through
+  `Android::requestPermission` (`Core/Android/Permissions-Android.h`).
+- `EACP_ANDROID_SDK` (default: the SDK found above) — Gradle's `sdk.dir`.
+- `EACP_ANDROID_MIN_SDK` (default `33`) — `minSdk` and the level a configure
+  compiles for: eacp's floor, an app's decision. The NDK carries every level's
+  sysroot, so nothing installed decides it.
+- `EACP_ANDROID_TARGET_SDK` (default `35`) — `targetSdk`.
+- `EACP_ANDROID_COMPILE_SDK` (default empty) — `compileSdk`. Empty is the
+  newest platform under `<sdk>/platforms`, previews skipped; with none
+  installed it is the target level, with a warning, and Gradle downloads it on
+  sync once the SDK licenses are accepted. Below the target level fails the
+  configure.
+- `EACP_ANDROID_GRADLE_PLUGIN` (default `9.4.1`) and `EACP_ANDROID_GRADLE`
+  (default `9.8.0`) — the Android Gradle Plugin and Gradle, a tested pair an
+  app may raise. Both are downloaded, not installed, so nothing on the machine
+  picks them.
+
+The module's `ndkVersion` is the NDK the configure compiled with, so a
+project's own toolchain file carries through to Studio.
+
+Gradle runs the CMake that ran the configure and looks for Ninja beside it,
+in the SDK's own CMake package, or on its PATH. `ResEmbed`'s generator is
+built for the host inside each module's configure, as on every cross build,
+so the host needs a C++ compiler; the Ninja Gradle found is handed to that
+configure too, so Studio started from the Dock, with no shell `PATH`, builds.
+[`Apps/Android/README.md`](../Apps/Android/README.md) is the walkthrough.
+
+Of the examples, an Android build takes `Apps/Android`, `Apps/GPU`, `Apps/UI`
+(`SVGDocument` included), `Apps/SVG` and `CameraViewDemo` from `Apps/Camera` —
+each an `eacp_add_app`, so each is a module of the project — and leaves out
+the rest, which are console tools, plugin hosts or need a capability Android
+lacks; the capability gates below still apply inside the five, so the GPU
+examples that paint a 2D overlay stay out.
+
+`Core` reaches the framework through JNI where Android has no C API
+(`Core/Android/Jni.h`), with the application `Context` from
+`Jni::setContext`, else `ActivityThread.currentApplication()`, and the activity
+itself from `Jni::activity`. A runtime permission is `Android::hasPermission`
+and `Android::requestPermission` (`Core/Android/Permissions-Android.h`); since
+NativeActivity never hands native code the dialog's result, a request is
+answered on the main thread when the activity resumes after the pause the
+dialog caused, and every caller waiting on that permission with it. `Clipboard` is
+`ClipboardManager` (`App/Clipboard-Android.cpp`): text only, `copyFiles`
+returns false, and a read is empty while the app lacks focus.
+`Apps::openExternalURL` is an `ACTION_VIEW` intent; the file pickers return
+`nullopt` at once, a Storage Access Framework picker needing activity-result
+plumbing NativeActivity does not have. `FilePath::appDataDirectory()` is
+`getFilesDir()` and `cacheDirectory()` is `getCacheDir()`, so
+`appSupportDirectory()` and `appCacheDirectory()` land under each.
+`Files::executablePath()` is the app's own `lib<Target>.so` (the process is the
+zygote's `app_process64`), so the fallback app name is the target's;
+`resourcesDirectory()` and `getBundleResourcePath()` are empty in an app,
+whose resources are APK assets with no path, readable only through
+`AAssetManager`, which eacp does not wrap yet. A binary run from `adb shell` is its own executable, with its
+resources beside it, as on desktop Linux.
+
+Android has no 2D `Context`, but it does have the image codecs:
+`Image-Android.cpp` decodes through `BitmapFactory.decodeByteArray` into an
+unpremultiplied `ARGB_8888` bitmap and encodes through `Bitmap.compress`, the
+pixels crossing with jnigraphics (`eacp-graphics` links it PRIVATE), so
+`Image::decode`, `load`, `encode` and `save` behave as on Apple and Windows,
+from any thread. `isSystemDarkMode()` reads the night bit of the activity's
+current configuration (`SystemAppearance-Android.cpp`). There is no
+change notification behind it on any platform; a caller asks again.
+
+## A local Miro source
+
+Miro is fetched via CPM from `eyalamirmusic/Miro` by default. To work against
+a local checkout while co-developing both repos, pass
+`-DCPM_Miro_SOURCE=$HOME/Code/Miro` at configure time; CPM honours
+`CPM_<Name>_SOURCE` and uses the local path instead of the fetch.
+
+```bash
+cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Debug -DEACP_UNITY_BUILD=OFF \
+      -DCPM_Miro_SOURCE=$HOME/Code/Miro
+```
+
+Use `$HOME`, not `~`. CMake does not expand `~`, and shell tilde expansion is
+suppressed inside quotes, so `-DCPM_Miro_SOURCE="~/Code/Miro"` silently
+configures against a non-existent path and fails later with errors like
+`Unknown CMake command "miro_add_type_export"`.
+
+## App targets
+
+An app bundle is set up with the functions in `CMake/TargetSetup.cmake`, which
+a project that fetches eacp has as well:
+
+- `set_default_target_setting(target)` — the warning level, LTO in Release,
+  and on Apple the bundle's `Info.plist` from eacp's template
+  (`CMake/macOSBundleInfo.plist.in`, or the iOS one), unless the target
+  already has one.
+- `eacp_set_gui_subsystem(target)` — a windowed app on Windows, and the app's
+  name and version stamped into the binary.
+- `eacp_set_app_icon(target IMAGE ...)` — the at-rest icon.
+- `eacp_add_plist_entries(target key value ...)` — keys added to the
+  template's plist, for the usage description macOS wants before it grants
+  the camera or the microphone, or `LSUIElement` for a menu-bar app. `TRUE`
+  and `FALSE` become booleans, anything else a string. Calls accumulate, and
+  may come before or after `set_default_target_setting`.
+
+```cmake
+eacp_add_plist_entries(MyApp
+        NSMicrophoneUsageDescription "MyApp listens to transcribe what it hears."
+        LSUIElement TRUE)
+```
+
+The generated template lands in the target's binary directory as
+`<target>-Info.plist.in`. An app that needs more than key-value entries sets
+`MACOSX_BUNDLE_INFO_PLIST` to a template of its own, which
+`set_default_target_setting` leaves alone. The template paths are
+`EACP_MACOS_PLIST` and `EACP_IOS_PLIST`, published when `TargetSetup` is
+included, so a project that fetches eacp reads them without running
+`eacp_default_setup()`.
+
+The deployment floors are macOS 11.0 and iOS 15.0, Xcode 27's simulator
+floor. `CMake/AppleSetup.cmake` claims `CMAKE_OSX_DEPLOYMENT_TARGET` only
+when nothing has filled it, so `-DCMAKE_OSX_DEPLOYMENT_TARGET=...` on the
+command line wins on both.
+
+iOS signing works the same way. `eacp_default_setup()` signs with
+`EACP_APPLE_DEVELOPMENT_TEAM` (a cache variable, eacp's own team by default,
+empty for none) and the `iPhone Developer` identity, but only where the project
+leaves `CMAKE_XCODE_ATTRIBUTE_DEVELOPMENT_TEAM` and
+`CMAKE_XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY` unset. The defaults are applied at
+the end of the top-level directory, so a project's own team wins however it
+sets it: on the command line, or as a normal variable or a cache entry, before
+or after eacp's setup runs, and an empty team included.
+`Tests/AppleSetup` checks each of those against the generated Xcode project.
+
+## Who owns the process
+
+Every statically linked eacp copy in a process (the executable's, and one per
+library that links eacp) answers three questions about itself
+(`Core/Plugins/ModuleInfo.h`):
+
+- **Identity**: the image the copy is compiled into, which keys the per-image
+  OS registrations that must not collide between copies, such as Win32 window
+  classes (`getCurrentModuleHandle`, `getCurrentModulePath`,
+  `getModuleIdentitySuffix`).
+- **Role**: is the copy the application, or a guest in a process someone else
+  owns (`Platform::isStandalone()`/`isDLL()`)? A guest does not run the loop in
+  `Apps::run<T>()`, defers alerts to its host, and on Linux attaches to an
+  eacp host's root loop and prefers X11.
+- **Product image**: the image that is the application to the user and the
+  OS: what `Files::applicationPath()` names, where the Windows icon is loaded
+  from, what the WebView2 data folder is named after (`getProductModulePath`,
+  `getProductModuleHandle`).
+
+A copy in the executable is the application and its product is the
+executable; a copy in a library is a guest and its product is its library.
+Both are decided from the loaded images by address (the executable's `HMODULE`
+on Windows, the Mach-O file type on macOS, the main program's `PT_LOAD`
+segments from `dl_iterate_phdr` on Linux), never from paths, so a bare name on
+`PATH`, a rewritten `argv[0]` or a `chdir` after a relative launch change
+nothing. On Linux the executable's path is `/proc/self/exe`, so under an
+explicitly invoked loader (`ld.so ./app`) `applicationPath()` names the loader.
+Android's app is a library NativeActivity loads, and `isDLL()` is false there.
+
+A thin launcher whose application, eacp included, lives in a library it links
+claims that library's copy, which then is the application with the launcher as
+its product, while its identity stays the library:
+
+```cpp
+// In the library
+EACP_PLUGIN_EXPORT const void* myAppModuleAddress()
+{
+    return eacp::Plugins::getCurrentModuleAddress();
+}
+
+// In the executable
+#include <eacp/Core/Plugins/ClaimCopy.h>
+
+extern "C" const void* myAppModuleAddress();
+EACP_CLAIM_COPY(myAppModuleAddress());
+```
+
+```cmake
+target_link_libraries(MyLauncher PRIVATE MyAppLibrary)
+eacp_claim_copy(MyLauncher)
+```
+
+The macro defines `eacpClaimedCopy`, which each copy looks up in the
+executable alone and compares by image with its own, so any other copy, such
+as a plugin the launcher loads, is still a guest. It is read in the copy's
+first static initialiser, before the executable's C runtime is up, so the
+expression must be a plain call into the library, not `&importedFunction`
+(on Windows the executable's import thunk). `eacp_claim_copy` exports the
+symbol on Linux (`--export-dynamic-symbol`: GNU ld 2.35+, gold, lld 11+, mold),
+and without it the macro's `static_assert` fails the build on every platform.
+The launcher must link the library rather than `dlopen` it, and should carry
+no eacp copy of its own, or two copies would both own the loop.
+`Tests/Core/ModuleRoleTests.cpp` covers the claim, and
+`ModuleInfoTests-Posix.cpp` launches a standalone binary every way that used
+to fool the Linux check.
+
+## Capability variables
+
+The top-level `CMakeLists.txt` decides this once, in seven capability variables
+that `Lib`, `Apps` and `Tests` all read rather than restating the platform test.
+The three drawing ones are on together on every platform that draws — they
+stay three nested variables because each gates a different set of modules, and
+a new port reaches them one at a time; the next three hang off
+`EACP_HAS_DRAW` and are Apple/Windows-only, capture excepted, which Android
+has too, and the WebView, which desktop Linux has wherever WebKitGTK 4.1 or
+WPE WebKit 2.0 is installed, and `EACP_HAS_COREML` hangs off
+`EACP_HAS_GPU` and is Apple-only. `Network` needs none of them: it is
+unconditional, over NSURLSession and Network.framework on Apple, WinHTTP on
+Windows, libcurl on Linux and Java's `HttpURLConnection` and sockets through
+JNI on Android, and the WebView page bridge over its RPC, `eacp-ui-network`
+and their tests build with it:
+
+| Variable | On when | Gates |
+| --- | --- | --- |
+| `EACP_HAS_DRAW` | `EACP_BUILD_GRAPHICS`, and Apple, Windows, Linux or Android | `Graphics` — `EmbeddedView` with it, embedding being a windowing feature rather than a drawing one — and `Tests/Graphics` |
+| `EACP_HAS_GPU` | `EACP_HAS_DRAW`, and Apple, Windows, Linux or Android | `GPU`, `GPUWidgets`, `Sprites`, their tests, `Apps/GPU` and `Apps/Plugins` |
+| `EACP_HAS_TEXT` | `EACP_HAS_GPU`, and Apple, Windows, Linux or Android | `Text`, `UI`, `SVG` (`SVGComponent`, its only renderer), their tests, `Apps/UI` (`SVGDocument` included), `Apps/SVG` and the GPU examples that draw glyphs |
+| `EACP_HAS_CONTEXT` | `EACP_HAS_DRAW`, and Apple or Windows | the platform's own 2D tier: `Graphics::Context`, `Font`, `TextMetrics`, `TextInput`, the retained layers and layer views, the image codecs (Android and Linux have those without the rest) — and so `Apps/Graphics` and the examples that paint a 2D overlay |
+| `EACP_HAS_CAPTURE` | `EACP_HAS_DRAW`, and Apple, Windows or Android | `Camera`, `CameraView`, their tests and `Apps/Camera`; `Video`, `VideoView` and theirs too but on iOS and Android, which have no decoder or encoder behind them |
+| `EACP_HAS_WEBVIEW` | `EACP_HAS_DRAW` and `EACP_BUILD_WEBVIEW`, and Apple or Windows; or `EACP_HAS_GPU` and `EACP_BUILD_WEBVIEW` on desktop Linux where the WebKit `EACP_LINUX_WEBVIEW_BACKEND` asks for is found | the native `WebView`: WKWebView, WebView2, and on Linux WebKitGTK 4.1 in a helper process embedded over XEmbed (`gtk`) or WPE WebKit presented through a `GPUView` child, with no input yet (`wpe`) |
+| `EACP_HAS_COREML` | `EACP_HAS_GPU`, and Apple | `eacp-ml`, the Core ML runner, `MLTests` and `Apps/ML` |
+`EACP_HAS_CONTEXT` is also a compile definition on `eacp-graphics`, so the
+`Graphics.h` umbrella leaves the 2D-tier headers out where it is off and a
+caller reaching one fails to compile rather than to link. `EACP_HAS_COREML` is
+one on `eacp-ml` in the same way.
+
+All seven are also published as `INTERNAL` cache entries, so a project that
+takes eacp with `add_subdirectory` or CPM — where eacp's own normal variables
+stay in its child scope — reads them like any other variable once the call has
+returned, and gates its own targets on them rather than probing for a target:
+
+```cmake
+CPMAddPackage("gh:eyalamirmusic/eacp#develop")
+
+if (EACP_HAS_TEXT)
+    add_subdirectory(MyUIComponents)
+endif ()
+```
+
+The cache entry is forced to what this configure decided every time, so it is
+never stale after a reconfigure; read it only after eacp has been added, since
+before that it holds the previous run's answer, or nothing on a first one.
+
+## The pieces that build everywhere
+
+Four pieces of the gated modules are portable and so sit outside all seven:
+they are built and tested on every platform, Linux included, because none
+touches a device. `eacp-gpu-codegen` is the shader EDSL and the MSL, HLSL and GLSL
+emitters — string generation with no GPU under it, checked by
+`GPUCodegenTests`. `eacp-cpu-compute` runs the kernels that EDSL records on the
+CPU, checked by `CpuComputeTests` and timed by `CpuComputeBench`; it is also
+what gives `GPUCodegenTests` and `GPUTests` a numeric half that runs with no
+device, so the Linux lanes without a driver check what a kernel computes, not
+only that its GLSL compiles. `eacp-webview-bridge` is the page bridge over a
+`ScriptHost` rather than over a web view, checked by `ScriptHostTests`. And
+`eacp-ml-graph` is the graph builder and the MIL, protobuf and blob writers —
+bytes in and bytes out, with no Core ML under it — checked by `MLGraphTests`.
+
+A fifth, `eacp-spirv`, wraps glslang as a GLSL-to-SPIR-V compiler
+(`SpirvTests`) and is built on Linux only by default: the Vulkan backend is the
+one that ships it, and the two Linux lanes without a Vulkan device build it
+too, so the GLSL dialect is compiled for real there before any device is
+involved — every GLSL source `GPUCodegenTests` emits, every hand-written GLSL
+twin in `GPUTests` and every module shader `UITests` reaches is compiled by
+glslang as part of the test. macOS and Windows skip the fetch; passing
+`-DEACP_BUILD_SPIRV=ON` there builds it and turns those checks on. Passing
+`OFF` on Linux is only meaningful together with `-DEACP_BUILD_GRAPHICS=OFF`:
+the Vulkan backend has no shader compiler in the OS, so a Linux graphics build
+without it stops at configure time and says so.
+
+## Continuous integration
+
+`.github/workflows/build.yml` builds and runs the test suite on macOS
+(universal), Windows x64 and ARM64 (MSVC and clang-cl) and Linux (GCC, Clang,
+and a Clang lane that runs the graphics backend on lavapipe under a headless
+Weston and then under an Xvfb — all three build it and the WebKitGTK
+WebView, one has a device, a compositor and an X server to run them on — plus
+a fourth Linux lane for the WPE WebView, below), and builds iOS for the simulator
+and Android: an Ubuntu lane installs a pinned NDK with `sdkmanager`, configures
+against it with `-DCMAKE_SYSTEM_NAME=Android` and builds `HelloGPU` and
+`HelloNetwork` for `arm64-v8a`, which is every module an Android app links,
+the network backend included, then configures once
+more with no NDK named, which exercises the newest-installed path. The two
+Windows ARM64 lanes pass `-DEACP_BUILD_WEBVIEW=OFF`: the WebView example apps
+run their npm installs inside configure, several times slower on the ARM
+runners, and the x64 lanes cover the WebView2 backend. The clang-cl lanes
+compile with the clang-cl inside Visual Studio (`VC\Tools\Llvm`, handed to
+CMake as `CC` and `CXX`), not the image's standalone LLVM on `PATH`: an MSVC
+STL newer than that LLVM refuses to compile (STL1000), and Visual Studio's own
+is the one its STL was released against. The Windows lanes
+build the two hot-reload examples in dev mode, as every RelWithDebInfo Ninja
+build with `cl` or clang-cl does, and run `HotReloadEndToEnd`, which rebuilds
+and reloads a module of its own through `eacp_add_hot_reload`; a CI build in
+which that app came out static fails the configure rather than skip the
+test. Every lane
+configures with `EACP_CI_BUILD=ON` and `CMAKE_COMPILE_WARNING_AS_ERROR=ON`, so
+a warning in any compiled target fails the lane — and the workflow sets
+`EACP_SHADER_WARNINGS_AS_ERRORS=1` for every step, so a shader compiler's
+warning fails it too, in the build-time shader tool and at run time alike
+(`Lib/eacp/GPU/README.md`, "Compile messages") — and builds `RelWithDebInfo`:
+the tests run optimized code, as a shipped build does, while the link-time
+optimization eacp's targets take under `Release` stays off — it roughly
+tripled the macOS and MSVC build steps for a few seconds of test time. The
+`NDEBUG`-only paths — the D3D12 debug layer, `Device::assertOwningThread`, the
+Android JNI local-reference check — are exercised by a local Debug build, not by CI.
+
+Every lane of the build matrix compiles through [ccache](https://ccache.dev)
+(`hendrikmuhs/ccache-action`, which installs it and keeps its directory in the
+Actions cache under one key per compiler and architecture; the two Linux Clang
+lanes compile identical objects and share one). A translation unit whose
+preprocessed text, compiler and flags match an earlier run is restored rather
+than compiled, which is every third-party object on every run — glslang, Miro,
+NanoTest's generated registrations — and most of eacp's own on a change that
+stays inside one module; under the unity build a batch misses as a whole when
+any file in it changed. It runs in depend mode (`CCACHE_DEPEND`), hashing the
+include files the compiler's own dependency output names rather than running
+the preprocessor a second time, so a miss costs the compile and nothing more.
+Each lane's cache is capped at 1 GB and trimmed after
+the build to what that build touched, so the nine stay inside the repository's
+10 GB. Two configure flags go with it: the Windows lanes pass
+`-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded` (`/Z7`), because the default
+`/Zi` writes one PDB per target that every translation unit appends to, which
+no per-object cache can restore, and `EACP_PCH` stays off (see above). CPM's
+sources are not cached: every dependency but glslang and the Vulkan trio is
+pinned to `main`, and a cached checkout of a moving branch is never
+re-fetched.
+
+The Linux lanes install the packages listed in [Linux.md](Linux.md),
+WebKitGTK 4.1 (`libwebkit2gtk-4.1-dev`) among them, so all three build the
+WebView on its GTK backend. The `xdg-desktop-portal` it recommends is removed
+again: outside a graphical session the runner's systemd activates it and it
+never answers, and every GTK process — libdecor's GTK plugin in any Wayland
+window, so the whole Weston step — waited out a 25 s D-Bus timeout per settings
+call before its first window. Its groups need an X server even headless — the
+helper opens one for its off-screen window — so they carry the ctest label
+`webview-x11` and the `eacp-linux-display` lock: the plain test step and the
+Weston step pass `-LE webview-x11`, and the Vulkan lane runs them in a step of
+their own under Xvfb with `--no-tests=error`, so a backend that went missing
+fails rather than passing empty, and with
+`WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1`, which is set for that step and
+nowhere else: Ubuntu restricts the unprivileged user namespaces WebKit's
+bubblewrap sandbox needs. The `Dockerfile` reproduces the four steps — a
+headless build, the suite under a headless Weston, the window and present
+suites again under an Xvfb, and the WebView there:
+
+```bash
+docker run --rm -e EACP_HEADLESS=1 -e EACP_REQUIRE_GPU=1 -e EACP_VK_SOFTWARE=1 \
+    -v "$PWD":/workspace eacp-ci-linux \
+    ci-build -DEACP_UNITY_BUILD=OFF
+
+docker run --rm -e EACP_REQUIRE_GPU=1 -e EACP_VK_SOFTWARE=1 -e EACP_REQUIRE_DISPLAY=1 \
+    -e EACP_REQUIRE_FONTS=1 -v "$PWD":/workspace eacp-ci-linux \
+    with-weston ctest --test-dir build-ci-linux --output-on-failure \
+    -E '^(X11|EmbeddedView|NativeChildSurface)(/|$)' -LE webview-x11
+
+docker run --rm -e EACP_REQUIRE_GPU=1 -e EACP_VK_SOFTWARE=1 -e EACP_REQUIRE_DISPLAY=1 \
+    -v "$PWD":/workspace eacp-ci-linux \
+    with-xvfb ctest --test-dir build-ci-linux --output-on-failure \
+    -R '^(X11|EmbeddedView|NativeChildSurface|Present)(/|$)'
+
+docker run --rm -e EACP_REQUIRE_DISPLAY=1 \
+    -e WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 -v "$PWD":/workspace eacp-ci-linux \
+    with-xvfb ctest --test-dir build-ci-linux --output-on-failure \
+    -L webview-x11 --no-tests=error
+```
+
+The WPE backend has a lane of its own, "Linux WebView", because the runners'
+Ubuntu packages no WPE WebKit 2.0: it runs in a `debian:sid`
+container, installs `Dockerfile.webview`'s packages (less the debugger),
+builds the whole tree with GCC under the same CI configuration plus
+`-DEACP_REQUIRE_WEBVIEW=ON -DEACP_LINUX_WEBVIEW_BACKEND=wpe`, so a WPE that
+went missing fails the configure rather than dropping the module or falling
+back to GTK, and runs the full suite once with
+`EACP_HEADLESS=1`, `EACP_REQUIRE_FONTS=1`, `EACP_REQUIRE_GPU=1`,
+`EACP_VK_SOFTWARE=1` and `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1` —
+bubblewrap cannot start in an unprivileged container. Then it runs the Linux
+Clang Vulkan lane's Weston and Xvfb steps with the same filters plus
+`WebViewPresent` in the Xvfb one, so the page reaching the swapchain is
+checked on both window systems. It compiles through ccache like the matrix,
+under a key of its own. `Dockerfile.webview`'s `ci-build` reproduces it locally (see
+[Linux.md](Linux.md), "WebView").
+
+A ctest entry is a group, not a case: `Tests/CMakeLists.txt` sets
+`NANO_TEST_GROUP_BY PREFIX`, so every case named `X11/...` runs in the one
+process behind the entry `X11`, and a filter names the group, as `^X11$` does.
+One case runs on its own through its binary, `X11WindowTests --test
+X11/windowComesUpAtItsConfiguredSize`, and one group through `ctest -R '^X11$'`. The groups that
+share a display or the clipboard take a `RESOURCE_LOCK` by group name, set in
+the `TEST_INCLUDE_FILES` of their test directories.
+
+The environment variables those commands set — `EACP_VK_SOFTWARE`,
+`EACP_REQUIRE_GPU`, `EACP_REQUIRE_DISPLAY`, `EACP_REQUIRE_FONTS`,
+`EACP_HEADLESS` — are described in [Linux.md](Linux.md) and in the "Running
+it" section of `Lib/eacp/GPU/README.md`.
+
+On Windows, a session with no desktop compositor — a service, a CI runner, a
+job started over ssh, which lands in session 0 — cannot create a
+DirectComposition device (`E_ACCESSDENIED`). Nothing reaches the screen there,
+but DirectWrite, Direct2D and `renderToImage` still work, and so do the tests
+that use them; the ones that need on-screen composition self-skip.
+`EACP_DCOMP_UNAVAILABLE=1` forces that state on a desktop that has a
+compositor, which is how `NoCompositionTests` checks it on any machine.

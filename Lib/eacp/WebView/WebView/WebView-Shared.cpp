@@ -7,7 +7,10 @@
 #include "StreamingRange.h"
 #include "WebViewDetail.h"
 
+#include <eacp/Core/App/AppEnvironment.h>
+#include <eacp/Core/Platform/Platform.h>
 #include <eacp/Core/Threads/EventLoop.h>
+#include <eacp/Core/Utils/File.h>
 #include <eacp/Core/Utils/Singleton.h>
 #include <eacp/Core/Utils/Strings.h>
 #include <eacp/Graphics/Image/Image.h>
@@ -20,13 +23,13 @@ WebView::SnapshotCallback
 {
     auto answered = std::make_shared<bool>(false);
 
-    auto once = [answered, callback = std::move(callback)](Bytes pngBytes,
-                                                           const std::string& error)
+    auto once = [answered, deliver = std::move(callback)](Bytes pngBytes,
+                                                          const std::string& error)
     {
         if (std::exchange(*answered, true))
             return;
 
-        callback(std::move(pngBytes), error);
+        deliver(std::move(pngBytes), error);
     };
 
     // The deadline rides the run loop rather than a thread of its own, and a
@@ -36,18 +39,28 @@ WebView::SnapshotCallback
     return once;
 }
 
+void WebView::evaluateJavaScript(const std::string& script)
+{
+    evaluateJavaScript(script, nullptr);
+}
+
+bool WebView::hasAsyncContent() const
+{
+    return true;
+}
+
 void WebView::captureAsyncContent(float, std::function<void(Image)> done)
 {
     takeSnapshot(
-        [done = std::move(done)](Bytes pngBytes, const std::string& error)
+        [onImage = std::move(done)](Bytes pngBytes, const std::string& error)
         {
             if (!error.empty() || pngBytes.empty())
             {
-                done({});
+                onImage({});
                 return;
             }
 
-            done(Image::decode(pngBytes));
+            onImage(Image::decode(pngBytes));
         });
 }
 
@@ -140,57 +153,12 @@ namespace
 {
 std::optional<RangeSize> parseRangeSize(std::string_view text)
 {
-    if (text.empty())
+    auto value = Strings::tryParseWholeNumber(text);
+
+    if (!value)
         return std::nullopt;
 
-    auto value = RangeSize {0};
-
-    for (auto c: text)
-    {
-        if (c < '0' || c > '9')
-            return std::nullopt;
-
-        value = value * 10 + static_cast<RangeSize>(c - '0');
-    }
-
-    return value;
-}
-
-int hexDigit(char c)
-{
-    if (c >= '0' && c <= '9')
-        return c - '0';
-    if (c >= 'a' && c <= 'f')
-        return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F')
-        return c - 'A' + 10;
-    return -1;
-}
-
-std::string percentDecode(std::string_view encoded)
-{
-    auto out = std::string {};
-    out.reserve(encoded.size());
-
-    for (auto i = 0; i < (int) encoded.size(); ++i)
-    {
-        if (encoded[i] == '%' && i + 2 < (int) encoded.size())
-        {
-            auto hi = hexDigit(encoded[i + 1]);
-            auto lo = hexDigit(encoded[i + 2]);
-
-            if (hi >= 0 && lo >= 0)
-            {
-                out.push_back(static_cast<char>((hi << 4) | lo));
-                i += 2;
-                continue;
-            }
-        }
-
-        out.push_back(encoded[i]);
-    }
-
-    return out;
+    return static_cast<RangeSize>(*value);
 }
 } // namespace
 
@@ -322,13 +290,13 @@ std::string fileURLToPath(std::string_view url)
     if (slash == std::string_view::npos)
         return {};
 
-    auto decoded = percentDecode(rest.substr(slash));
+    auto decoded = Strings::percentDecode(rest.substr(slash));
 
     // A Windows drive path arrives as "/C:/dir/file"; drop the leading slash
     // so it parses as the native "C:/dir/file". POSIX paths ("/var/...") have
     // no drive letter and are left untouched.
     if (decoded.size() >= 3 && decoded[0] == '/'
-        && std::isalpha(static_cast<unsigned char>(decoded[1])) && decoded[2] == ':')
+        && Strings::isAsciiLetter(decoded[1]) && decoded[2] == ':')
         decoded.erase(0, 1);
 
     return decoded;
@@ -336,10 +304,10 @@ std::string fileURLToPath(std::string_view url)
 
 FileProvider fromResEmbed(std::string category)
 {
-    return [category = std::move(category)](
+    return [embedCategory = std::move(category)](
                std::string_view path) -> std::optional<ByteView>
     {
-        auto view = ResEmbed::get(std::string(path), category);
+        auto view = ResEmbed::get(std::string(path), embedCategory);
 
         if (!view)
             return std::nullopt;
@@ -348,11 +316,19 @@ FileProvider fromResEmbed(std::string category)
     };
 }
 
+WebView::Options embeddedOptions(std::string category)
+{
+    auto options = WebView::Options {};
+    options.embedded.enabled = true;
+    options.embedded.provider = fromResEmbed(std::move(category));
+    return options;
+}
+
 StreamingProvider
     fileStreamProvider(Vector<std::string> roots,
                        std::function<std::string(std::string_view path)> mimeForFile)
 {
-    return [roots = std::move(roots), mimeForFile = std::move(mimeForFile)](
+    return [allowedRoots = std::move(roots), mimeOverride = std::move(mimeForFile)](
                std::string_view url) -> std::optional<StreamingResource>
     {
         auto pathStr = fileURLToPath(url);
@@ -366,9 +342,9 @@ StreamingProvider
         auto file = std::make_shared<eacp::File>(pathStr);
 
         auto allowed =
-            roots.empty()
-            || std::any_of(roots.begin(),
-                           roots.end(),
+            allowedRoots.empty()
+            || std::any_of(allowedRoots.begin(),
+                           allowedRoots.end(),
                            [&](const auto& root) { return file->isUnder(root); });
 
         if (!allowed || !file->isRegularFile() || !file->openForRead())
@@ -376,7 +352,7 @@ StreamingProvider
 
         auto response = StreamingResource {};
         response.mimeType =
-            mimeForFile ? mimeForFile(pathStr) : mimeForPath(pathStr);
+            mimeOverride ? mimeOverride(pathStr) : mimeForPath(pathStr);
         response.size = file->size();
         response.read = [file](RangeSize offset, ByteSpan out)
         { return (int) file->read(offset, out); };
@@ -389,11 +365,11 @@ namespace
 ResourceProvider makeResourceProviderFromFiles(FileProvider provider,
                                                std::string indexFile)
 {
-    return [provider = std::move(provider), indexFile = std::move(indexFile)](
+    return [files = std::move(provider), index = std::move(indexFile)](
                std::string_view url) -> std::optional<ResourceResponse>
     {
-        auto path = pathFromURL(url, indexFile);
-        auto bytes = provider ? provider(path) : std::nullopt;
+        auto path = pathFromURL(url, index);
+        auto bytes = files ? files(path) : std::nullopt;
 
         if (!bytes)
             return std::nullopt;
@@ -432,6 +408,9 @@ WebView::WebView(Options options)
 
     if (options.embedded.enabled && !useDevServer)
         registerEmbeddedScheme(options);
+
+    if (useDevServer)
+        options.trustedOrigins.add(options.embedded.devServerURL);
 
     auto embedded = options.embedded;
     initNative(std::move(options));
@@ -491,7 +470,9 @@ void WebView::installWindowControlSupport()
         throw std::runtime_error(
             "eacp-webview: embedded window-controls.js resource not found");
 
-    auto platform = std::string {Platform::isWindows() ? "windows" : "mac"};
+    auto platform = std::string {Platform::isWindows() ? "windows"
+                                 : Platform::isLinux() ? "linux"
+                                                       : "mac"};
     addUserScript("window.__eacpPlatform = '" + platform + "';\n" + shim.toString(),
                   true);
     addScriptMessageHandler("__eacpWindowControl",

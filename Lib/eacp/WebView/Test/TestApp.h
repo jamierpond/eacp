@@ -2,6 +2,8 @@
 
 #include "AppDriver.h"
 
+#include <eacp/Core/Utils/Singleton.h>
+
 #include <NanoTest/NanoTest.h>
 
 #include <type_traits>
@@ -38,6 +40,12 @@ struct TestApp
         construct();
         if (readyCheck)
             readyCheck(*driverImpl);
+    }
+
+    void shutdown()
+    {
+        driverImpl.reset();
+        instance.reset();
     }
 
     // Installs a check to run after each construction (initial and
@@ -77,17 +85,17 @@ namespace Detail
 // std::function<void()> per fixture type; the test() wrapper fires
 // all of them before each body. Lives as a process singleton so the
 // list survives static-init ordering quirks.
-inline Vector<std::function<void()>>& restartRegistry()
-{
-    return Singleton::get<Vector<std::function<void()>>>();
-}
-
-inline void runAllRestarts()
-{
-    for (auto& cb: restartRegistry())
-        cb();
-}
+Vector<std::function<void()>>& restartRegistry();
+void runAllRestarts();
+Vector<std::function<void()>>& shutdownRegistry();
 } // namespace Detail
+
+// Destroys every fixture createTestApp<T>() made. The test main calls it once
+// the tests have run, while the event loop and every static the app's teardown
+// reaches are still alive: left to the fixture singletons, the apps would be
+// destroyed during exit(), after statics constructed later than them (the
+// callAfter scheduler, a backend's own registries) were already gone.
+void shutdownTestApps();
 
 // Returns the process-singleton TestApp<T>. On first call, registers
 // a type-erased restart hook so the test() wrapper rebuilds the
@@ -110,6 +118,8 @@ TestApp<T>& createTestApp(std::string_view readySelector = {})
 
         Detail::restartRegistry().add([]
                                       { Singleton::get<TestApp<T>>().restart(); });
+        Detail::shutdownRegistry().add([]
+                                       { Singleton::get<TestApp<T>>().shutdown(); });
 
         return self;
     }();
@@ -132,14 +142,14 @@ struct TestProxy
     template <typename Fn>
     TestProxy& operator=(Fn body)
     {
-        inner = [body = std::move(body)]
+        inner = [testBody = std::move(body)]
         {
             Detail::runAllRestarts();
 
             if constexpr (std::is_void_v<std::invoke_result_t<Fn>>)
-                body();
+                testBody();
             else
-                body().waitFor(defaultTestTimeout);
+                testBody().waitFor(defaultTestTimeout);
         };
         return *this;
     }
@@ -147,9 +157,6 @@ struct TestProxy
     nano::TestProxy inner;
 };
 
-inline TestProxy test(std::string_view name)
-{
-    return {nano::test(name)};
-}
+TestProxy test(std::string_view name);
 
 } // namespace eacp::WebView::Test

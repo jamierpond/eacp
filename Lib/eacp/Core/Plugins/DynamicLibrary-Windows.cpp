@@ -1,7 +1,7 @@
 #include "DynamicLibrary.h"
 #include "DynamicLibraryPlatform.h"
 
-#include "../Utils/WinInclude.h"
+#include "../Utils/UniqueHandle-Windows.h"
 
 namespace eacp::Plugins
 {
@@ -10,6 +10,39 @@ namespace Detail
 void* loadImage(const FilePath& path)
 {
     return LoadLibraryW(path.wide().c_str());
+}
+
+std::string lastLoadError()
+{
+    auto code = GetLastError();
+    char* buffer = nullptr;
+    auto flags = FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM
+                 | FORMAT_MESSAGE_IGNORE_INSERTS;
+    auto length =
+        FormatMessageA(flags, nullptr, code, 0, (LPSTR) &buffer, 0, nullptr);
+    auto message = length == 0 ? std::string {} : std::string(buffer, length);
+    LocalFree(buffer);
+
+    while (!message.empty() && (message.back() == '\n' || message.back() == '\r'))
+        message.pop_back();
+
+    return "error " + std::to_string(code) + ": " + message;
+}
+
+long long currentProcessId()
+{
+    return (long long) GetCurrentProcessId();
+}
+
+bool isProcessRunning(long long processId)
+{
+    const auto process =
+        Windows::UniqueHandle {OpenProcess(SYNCHRONIZE, FALSE, (DWORD) processId)};
+
+    if (!process)
+        return GetLastError() == ERROR_ACCESS_DENIED;
+
+    return WaitForSingleObject(process.get(), 0) == WAIT_TIMEOUT;
 }
 
 void unloadImage(void* handle)

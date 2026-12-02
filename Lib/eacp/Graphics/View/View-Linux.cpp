@@ -1,72 +1,70 @@
 #include "View-Linux.h"
 
 #include "View.h"
-#include "WaylandViewSurface-Linux.h"
 #include "../Image/Image.h"
-#include "../Window/WaylandDisplay-Linux.h"
-#include "../Window/WaylandInput-Linux.h"
+#include "../Window/LinuxWindowSurface-Linux.h"
+#include "../Window/LinuxWindowSystem-Linux.h"
 
 #include <eacp/Core/Threads/Async.h>
 #include <eacp/Core/Threads/EventLoop.h>
+#include <eacp/Core/Utils/Singleton.h>
 
 #include <algorithm>
 #include <cmath>
 #include <memory>
 #include <unordered_map>
+#include <vector>
 
 namespace eacp::Graphics
 {
 namespace
 {
-struct WaylandViewRecord
+struct LinuxViewRecord
 {
     ViewSurface record;
 
     View* view = nullptr;
-    wl_surface* surface = nullptr;
-    wl_subsurface* subsurface = nullptr;
-    wp_viewport* viewport = nullptr;
-    wl_callback* frameCallback = nullptr;
 
-    // A frame callback only ever arrives after a commit that carried a buffer,
-    // so this is how the surface says it has content to re-commit.
-    bool presented = false;
+    // The window system's child surface; null while the view has none.
+    std::unique_ptr<ViewSurfaceNative> native;
 
     bool repaintPending = false;
 };
 
 // Shared so a deferred repaint can hold a weak reference to it.
-using WaylandViewRecordPtr = std::shared_ptr<WaylandViewRecord>;
+using LinuxViewRecordPtr = std::shared_ptr<LinuxViewRecord>;
 
-std::unordered_map<View*, WaylandViewRecordPtr>& waylandViewRecords()
+// These registries are never destroyed, for the reason Singleton::getImmortal
+// gives: a view or window closed after main returns - from an exit handler, or
+// by a static built before them - deregisters from them after every
+// function-local static made since has been destroyed.
+std::unordered_map<View*, LinuxViewRecordPtr>& linuxViewRecords()
 {
-    static auto records = std::unordered_map<View*, WaylandViewRecordPtr> {};
-    return records;
+    return Singleton::getImmortal<std::unordered_map<View*, LinuxViewRecordPtr>>();
 }
 
-std::unordered_map<View*, WaylandWindowSurface*>& waylandContentViewWindows()
+std::unordered_map<View*, LinuxWindowSurface*>& linuxContentViewWindows()
 {
-    static auto windows = std::unordered_map<View*, WaylandWindowSurface*> {};
-    return windows;
+    return Singleton::getImmortal<std::unordered_map<View*, LinuxWindowSurface*>>();
 }
 
-WaylandViewRecord* waylandFindViewRecord(View& view)
+LinuxViewRecord* linuxFindViewRecord(View& view)
 {
-    auto& records = waylandViewRecords();
+    auto& records = linuxViewRecords();
     auto found = records.find(&view);
 
     return found == records.end() ? nullptr : found->second.get();
 }
 
-WaylandViewRecordPtr waylandFindViewRecordPtr(View& view)
+LinuxViewRecordPtr linuxFindViewRecordPtr(View& view)
 {
-    auto& records = waylandViewRecords();
+    auto& records = linuxViewRecords();
     auto found = records.find(&view);
 
-    return found == records.end() ? WaylandViewRecordPtr {} : found->second;
+    return found == records.end() ? LinuxViewRecordPtr {} : found->second;
 }
 
-View& waylandRootOf(View& view)
+View& linuxRootOf(View& view)
 {
     auto* root = &view;
 
@@ -76,15 +74,20 @@ View& waylandRootOf(View& view)
     return *root;
 }
 
-WaylandWindowSurface* waylandWindowForView(View& view)
+std::unordered_map<View*, LinuxNativeChild*>& linuxNativeChildren()
 {
-    auto& windows = waylandContentViewWindows();
-    auto found = windows.find(&waylandRootOf(view));
-
-    return found == windows.end() ? nullptr : found->second;
+    return Singleton::getImmortal<std::unordered_map<View*, LinuxNativeChild*>>();
 }
 
-bool waylandEffectivelyVisible(View& view)
+LinuxNativeChild* linuxFindNativeChild(View& view)
+{
+    auto& children = linuxNativeChildren();
+    auto found = children.find(&view);
+
+    return found == children.end() ? nullptr : found->second;
+}
+
+bool linuxEffectivelyVisible(View& view)
 {
     for (auto* node = &view; node != nullptr; node = node->getParent())
         if (!node->isVisible())
@@ -93,205 +96,107 @@ bool waylandEffectivelyVisible(View& view)
     return true;
 }
 
-int waylandRoundToPixels(float points, float scale)
+// A new child starts on top of its siblings, so one made for the content after
+// the menu bar's would cover an open menu: the bar's go back above it.
+void linuxKeepMenuBarOnTop(View& view,
+                           LinuxWindowSurface& window,
+                           const NativeSurfaceHandle& created)
 {
-    return std::max((int) std::lround(points * scale), 1);
-}
+    auto* bar = window.menuBarView;
 
-void waylandFrameDone(void* data, wl_callback* callback, uint32_t)
-{
-    auto& state = *static_cast<WaylandViewRecord*>(data);
-
-    if (state.frameCallback == callback)
-    {
-        wl_callback_destroy(state.frameCallback);
-        state.frameCallback = nullptr;
-    }
-
-    state.record.frameCallbackPending = false;
-    state.presented = true;
-
-    state.record.onFrameDone();
-}
-
-const wl_callback_listener waylandFrameListener {
-    .done = waylandFrameDone,
-};
-
-// wp_viewporter is the only way to express a fractional scale; without it the
-// buffer scale is a whole number. True when the pixel size or scale changed.
-bool waylandApplyViewGeometry(WaylandViewRecord& state,
-                              View& view,
-                              WaylandWindowSurface& window)
-{
-    auto bounds = view.getBounds();
-    auto origin = waylandViewOriginInWindow(view);
-
-    wl_subsurface_set_position(state.subsurface,
-                               (int32_t) std::lround(origin.x),
-                               (int32_t) std::lround(origin.y));
-
-    auto scale = window.scale;
-    auto pixelWidth = 0;
-    auto pixelHeight = 0;
-
-    if (state.viewport != nullptr)
-    {
-        pixelWidth = waylandRoundToPixels(bounds.w, scale);
-        pixelHeight = waylandRoundToPixels(bounds.h, scale);
-
-        wp_viewport_set_destination(state.viewport,
-                                    std::max((int32_t) std::lround(bounds.w), 1),
-                                    std::max((int32_t) std::lround(bounds.h), 1));
-    }
-    else
-    {
-        auto wholeScale = std::max((int) std::lround(scale), 1);
-
-        wl_surface_set_buffer_scale(state.surface, wholeScale);
-
-        pixelWidth = std::max((int) std::lround(bounds.w), 1) * wholeScale;
-        pixelHeight = std::max((int) std::lround(bounds.h), 1) * wholeScale;
-        scale = (float) wholeScale;
-    }
-
-    auto changed = pixelWidth != state.record.pixelWidth
-                   || pixelHeight != state.record.pixelHeight
-                   || scale != state.record.scale;
-
-    state.record.pixelWidth = pixelWidth;
-    state.record.pixelHeight = pixelHeight;
-    state.record.scale = scale;
-
-    // A subsurface's position is applied by its parent's commit, not its own.
-    wl_surface_commit(window.surface);
-
-    return changed;
-}
-
-void waylandCreateViewSurface(WaylandViewRecord& state,
-                              View& view,
-                              WaylandWindowSurface& window)
-{
-    auto* connection = waylandDisplay();
-
-    if (connection == nullptr || connection->getCompositor() == nullptr
-        || connection->getSubcompositor() == nullptr)
+    if (bar == nullptr || &linuxRootOf(view) == bar)
         return;
 
-    state.surface = wl_compositor_create_surface(connection->getCompositor());
+    for (auto& [other, state]: linuxViewRecords())
+        if (state->native != nullptr && &linuxRootOf(*other) == bar)
+            state->native->placeAbove(created);
+}
 
-    if (state.surface == nullptr)
+void linuxCreateViewSurface(LinuxViewRecord& state,
+                            View& view,
+                            LinuxWindowSurface& window)
+{
+    state.native = window.viewSurfaces->createSurface(view, state.record);
+
+    if (state.native == nullptr)
         return;
 
-    state.subsurface = wl_subcompositor_get_subsurface(
-        connection->getSubcompositor(), state.surface, window.surface);
+    linuxKeepMenuBarOnTop(view, window, state.record.handle);
 
-    // Desync, so the presenter's commits do not wait for the window's.
-    wl_subsurface_set_desync(state.subsurface);
-
-    if (auto* viewporter = connection->getViewporter())
-        state.viewport = wp_viewporter_get_viewport(viewporter, state.surface);
-
-    connection->registerSurface({state.surface, &window, &view});
-
-    waylandApplyViewGeometry(state, view, window);
-
-    state.record.display = connection->getDisplay();
-    state.record.surface = state.surface;
     state.record.frameCallbackPending = false;
-
     state.record.onAvailable();
 }
 
-void waylandDestroyViewSurface(WaylandViewRecord& state)
+void linuxDestroyViewSurface(LinuxViewRecord& state)
 {
-    if (state.surface == nullptr)
+    if (state.native == nullptr)
         return;
 
     // First, while everything is still alive: a swapchain outliving the
-    // wl_surface it was made from is a use-after-free inside the driver.
+    // surface it was made from is a use-after-free inside the driver.
     state.record.onLost();
 
-    state.record.display = nullptr;
-    state.record.surface = nullptr;
+    state.native.reset();
+
+    state.record.handle = {};
     state.record.pixelWidth = 0;
     state.record.pixelHeight = 0;
 
     // A callback that will never arrive must not hold the presenter forever.
     state.record.frameCallbackPending = false;
-    state.presented = false;
-
-    if (state.frameCallback != nullptr)
-    {
-        wl_callback_destroy(state.frameCallback);
-        state.frameCallback = nullptr;
-    }
-
-    if (auto* connection = waylandDisplay())
-        connection->unregisterSurface(state.surface);
-
-    if (state.viewport != nullptr)
-    {
-        wp_viewport_destroy(state.viewport);
-        state.viewport = nullptr;
-    }
-
-    if (state.subsurface != nullptr)
-    {
-        wl_subsurface_destroy(state.subsurface);
-        state.subsurface = nullptr;
-    }
-
-    wl_surface_destroy(state.surface);
-    state.surface = nullptr;
 }
 
-void waylandSyncOneViewSurface(View& view)
+void linuxSyncOneViewSurface(View& view)
 {
-    auto* state = waylandFindViewRecord(view);
+    if (auto* child = linuxFindNativeChild(view))
+        child->sync();
+
+    auto* state = linuxFindViewRecord(view);
 
     if (state == nullptr)
         return;
 
-    auto* window = waylandWindowForView(view);
+    auto* window = linuxWindowForView(view);
     auto bounds = view.getBounds();
 
-    auto wanted = window != nullptr && window->mapped && window->surface != nullptr
-                  && waylandEffectivelyVisible(view) && bounds.w > 0.f
-                  && bounds.h > 0.f;
+    auto wanted = window != nullptr && window->mapped
+                  && window->nativeSurface.isValid() && linuxEffectivelyVisible(view)
+                  && bounds.w > 0.f && bounds.h > 0.f;
 
     if (!wanted)
     {
-        waylandDestroyViewSurface(*state);
+        linuxDestroyViewSurface(*state);
         return;
     }
 
-    if (state->surface == nullptr)
+    if (state->native == nullptr)
     {
-        waylandCreateViewSurface(*state, view, *window);
+        linuxCreateViewSurface(*state, view, *window);
         return;
     }
 
-    if (waylandApplyViewGeometry(*state, view, *window))
+    if (state->native->applyGeometry())
         state->record.onResized();
 }
 
-void waylandSyncViewSurfaces(View& view)
+void linuxSyncViewSurfaces(View& view)
 {
-    waylandSyncOneViewSurface(view);
+    linuxSyncOneViewSurface(view);
 
     for (auto* child: view.getSubviews())
-        waylandSyncViewSurfaces(*child);
+        linuxSyncViewSurfaces(*child);
 }
 
-void waylandReleaseViewSurfaceTree(View& view)
+void linuxReleaseViewSurfaceTree(View& view)
 {
-    if (auto* state = waylandFindViewRecord(view))
-        waylandDestroyViewSurface(*state);
+    if (auto* child = linuxFindNativeChild(view))
+        child->release();
+
+    if (auto* state = linuxFindViewRecord(view))
+        linuxDestroyViewSurface(*state);
 
     for (auto* child: view.getSubviews())
-        waylandReleaseViewSurfaceTree(*child);
+        linuxReleaseViewSurfaceTree(*child);
 }
 } // namespace
 
@@ -312,12 +217,8 @@ struct View::Native
         ownerView->resizeFinished();
     }
 
-    void focus() { focused = true; }
-    bool hasFocus() const { return focused; }
-
     View* ownerView;
     Rect bounds;
-    bool focused = false;
 };
 
 View::View()
@@ -327,18 +228,27 @@ View::View()
 
 View::~View()
 {
-    if (auto* state = waylandFindViewRecord(*this))
-        waylandDestroyViewSurface(*state);
+    if (auto* state = linuxFindViewRecord(*this))
+        linuxDestroyViewSurface(*state);
 
-    waylandViewRecords().erase(this);
+    linuxViewRecords().erase(this);
+    linuxNativeChildren().erase(this);
 
-    // A content view dying first would leave the window holding a pointer.
-    auto& windows = waylandContentViewWindows();
+    // A root dying first would leave the window holding a pointer.
+    auto& windows = linuxContentViewWindows();
     auto owner = windows.find(this);
 
     if (owner != windows.end())
     {
-        owner->second->contentView = nullptr;
+        auto& window = *owner->second;
+
+        if (window.contentView == this)
+            window.contentView = nullptr;
+
+        if (window.menuBarView == this)
+            window.menuBarView = nullptr;
+
+        window.forgetRoot(this);
         windows.erase(owner);
     }
 
@@ -346,9 +256,10 @@ View::~View()
         layer->detachFromLayer();
 
     removeFromParent();
+    detachSubviews();
 }
 
-// Not a wl_surface: a presenting view's comes from requestViewSurface.
+// Not a native surface: a presenting view's comes from requestViewSurface.
 void* View::getHandle()
 {
     return impl.get();
@@ -361,7 +272,7 @@ void* View::getNativeLayer()
 
 void View::repaint()
 {
-    auto state = waylandFindViewRecordPtr(*this);
+    auto state = linuxFindViewRecordPtr(*this);
 
     if (state == nullptr || state->repaintPending)
         return;
@@ -369,7 +280,7 @@ void View::repaint()
     state->repaintPending = true;
 
     Threads::callAsync(
-        [weak = std::weak_ptr<WaylandViewRecord>(state)]
+        [weak = std::weak_ptr<LinuxViewRecord>(state)]
         {
             auto pending = weak.lock();
 
@@ -378,7 +289,7 @@ void View::repaint()
 
             pending->repaintPending = false;
 
-            if (pending->record.surface != nullptr)
+            if (pending->native != nullptr)
                 pending->record.onRepaint();
         });
 }
@@ -396,7 +307,7 @@ void View::setVisible(bool shouldBeVisible)
     visible = shouldBeVisible;
     notifyVisibilityChanged(shouldBeVisible);
 
-    waylandSyncViewSurfaces(*this);
+    linuxSyncViewSurfaces(*this);
 }
 
 Rect View::getBounds() const
@@ -408,53 +319,59 @@ void View::setBounds(const Rect& bounds)
 {
     impl->setBounds(bounds);
 
-    // Every descendant: a subsurface's position is the sum of its parent chain.
-    waylandSyncViewSurfaces(*this);
+    // Every descendant: a child surface's position is the sum of its parent
+    // chain.
+    linuxSyncViewSurfaces(*this);
 }
 
 // The origin when the pointer is elsewhere, or when there is no seat at all.
 Point View::getMousePosition() const
 {
-    auto* connection = waylandDisplay();
-
-    if (connection == nullptr || connection->getInput() == nullptr)
-        return {};
-
-    auto* input = connection->getInput();
-    auto* window = input->getPointerWindow();
+    auto* window = linuxPointerWindow();
 
     const View* root = this;
 
     while (root->getParent() != nullptr)
         root = root->getParent();
 
-    if (window == nullptr || window->contentView != root)
+    if (window == nullptr
+        || (window->contentView != root && window->menuBarView != root))
         return {};
 
-    auto origin = waylandViewOriginInWindow(*this);
-    auto position = input->getPointerPosition();
+    auto origin = linuxViewOriginInWindow(*this);
+    auto position = linuxPointerPosition();
 
     return {position.x - origin.x, position.y - origin.y};
 }
 
 // Applied at once, so a shape set from a mouseMoved handler takes effect now.
-void View::setMouseCursor(MouseCursor cursor)
+void View::setMouseCursor(const MouseCursor& cursor)
 {
     currentCursor = cursor;
 
-    if (auto* connection = waylandDisplay())
-        if (auto* input = connection->getInput())
-            input->refreshCursor();
+    linuxRefreshCursor();
+}
+
+View& View::setAcceptsFileDrops(bool value)
+{
+    properties.acceptsFileDrops = value;
+    return *this;
+}
+
+bool View::startFileDrag(const Vector<std::string>&, const FileDragOptions&)
+{
+    return false;
 }
 
 void View::focus()
 {
-    impl->focus();
+    takeKeyFocus();
+    linuxViewFocused(properties.wantsTextInput);
 }
 
 bool View::hasFocus() const
 {
-    return impl->hasFocus();
+    return holdsKeyFocus();
 }
 
 void notifyBackingScaleChanged(View& view)
@@ -469,44 +386,27 @@ void notifyBackingScaleChanged(View& view)
 
 ViewSurface& requestViewSurface(View& view)
 {
-    auto& records = waylandViewRecords();
+    auto& records = linuxViewRecords();
     auto found = records.find(&view);
 
     if (found == records.end())
     {
-        auto state = std::make_shared<WaylandViewRecord>();
+        auto state = std::make_shared<LinuxViewRecord>();
         state->view = &view;
 
         // Weak, so a hook outliving the view finds nothing, not a dangling
         // record.
-        auto weak = std::weak_ptr<WaylandViewRecord>(state);
+        auto weak = std::weak_ptr<LinuxViewRecord>(state);
 
         state->record.requestFrameCallback = [weak]
         {
             auto pending = weak.lock();
 
-            if (pending == nullptr || pending->surface == nullptr
+            if (pending == nullptr || pending->native == nullptr
                 || pending->record.frameCallbackPending)
                 return;
 
-            pending->frameCallback = wl_surface_frame(pending->surface);
-            wl_callback_add_listener(
-                pending->frameCallback, &waylandFrameListener, pending.get());
-
-            pending->record.frameCallbackPending = true;
-
-            // The request rides on a commit, and the caller may have nothing
-            // to present: an empty commit re-sends the buffer that is already
-            // there, which is what keeps a paced loop ticking. Before the
-            // first buffer there is nothing to re-send and no compositor would
-            // answer, so that one waits for the commit that maps the surface.
-            if (!pending->presented)
-                return;
-
-            wl_surface_commit(pending->surface);
-
-            if (auto* connection = waylandDisplay())
-                connection->flush();
+            pending->native->requestFrame();
         };
 
         found = records.emplace(&view, std::move(state)).first;
@@ -514,40 +414,96 @@ ViewSurface& requestViewSurface(View& view)
         // Deferred a turn: the caller is still inside this call and has not set
         // its hooks yet, so onAvailable would otherwise fire before it exists.
         Threads::callAsync(
-            [weak = std::weak_ptr<WaylandViewRecord>(found->second)]
+            [weak = std::weak_ptr<LinuxViewRecord>(found->second)]
             {
                 if (auto pending = weak.lock())
-                    waylandSyncOneViewSurface(*pending->view);
+                    linuxSyncOneViewSurface(*pending->view);
             });
     }
 
     return found->second->record;
 }
 
-void waylandBindWindowToContentView(View& contentView, WaylandWindowSurface& window)
+void linuxBindWindowToContentView(View& contentView, LinuxWindowSurface& window)
 {
-    waylandContentViewWindows()[&contentView] = &window;
-    waylandSyncViewSurfaces(contentView);
+    linuxContentViewWindows()[&contentView] = &window;
+    linuxSyncViewSurfaces(contentView);
 }
 
-void waylandUnbindWindowFromContentView(View& contentView)
+void linuxUnbindWindowFromContentView(View& contentView)
 {
-    waylandReleaseViewSurfaceTree(contentView);
-    waylandContentViewWindows().erase(&contentView);
+    auto& windows = linuxContentViewWindows();
+
+    if (auto found = windows.find(&contentView); found != windows.end())
+        found->second->forgetRoot(&contentView);
+
+    linuxReleaseViewSurfaceTree(contentView);
+    windows.erase(&contentView);
 }
 
-void waylandWindowSurfaceStateChanged(View& contentView)
+void linuxUnbindWindow(LinuxWindowSurface& window)
 {
-    waylandSyncViewSurfaces(contentView);
+    auto roots = Vector<View*> {};
+
+    for (auto& [root, owner]: linuxContentViewWindows())
+        if (owner == &window)
+            roots.add(root);
+
+    for (auto* root: roots)
+        linuxUnbindWindowFromContentView(*root);
 }
 
-Point waylandViewOriginInWindow(const View& view)
+void linuxWindowSurfaceStateChanged(View& contentView)
+{
+    auto* window = linuxWindowForView(contentView);
+
+    if (window == nullptr)
+    {
+        linuxSyncViewSurfaces(contentView);
+        return;
+    }
+
+    auto roots = Vector<View*> {};
+
+    for (auto& [root, owner]: linuxContentViewWindows())
+        if (owner == window)
+            roots.add(root);
+
+    for (auto* root: roots)
+        linuxSyncViewSurfaces(*root);
+}
+
+LinuxWindowSurface* linuxWindowForView(View& view)
+{
+    auto& windows = linuxContentViewWindows();
+    auto found = windows.find(&linuxRootOf(view));
+
+    return found == windows.end() ? nullptr : found->second;
+}
+
+void linuxRegisterNativeChild(View& view, LinuxNativeChild& child)
+{
+    linuxNativeChildren()[&view] = &child;
+}
+
+void linuxUnregisterNativeChild(View& view)
+{
+    linuxNativeChildren().erase(&view);
+}
+
+void linuxKeepMenuBarAbove(View& view, const NativeSurfaceHandle& created)
+{
+    if (auto* window = linuxWindowForView(view))
+        linuxKeepMenuBarOnTop(view, *window, created);
+}
+
+Point linuxViewOriginInWindow(const View& view)
 {
     auto origin = Point {};
 
-    // Stops before the root, whose bounds are the window's content rect.
-    for (const auto* node = &view; node->getParent() != nullptr;
-         node = node->getParent())
+    // The root included: its bounds are where it sits in the window, which
+    // for a content view under a menu bar is not the top.
+    for (const auto* node = &view; node != nullptr; node = node->getParent())
     {
         auto bounds = node->getBounds();
         origin.x += bounds.x;
@@ -557,6 +513,102 @@ Point waylandViewOriginInWindow(const View& view)
     return origin;
 }
 
+namespace
+{
+struct LinuxAsyncTarget
+{
+    View* view = nullptr;
+    Point offset;
+    float opacity = 1.f;
+};
+
+void collectLinuxAsyncContent(View& view,
+                              Point offset,
+                              float opacity,
+                              std::vector<LinuxAsyncTarget>& out)
+{
+    if (!view.isVisible())
+        return;
+
+    auto effectiveOpacity = opacity * view.getOpacity();
+
+    if (view.hasAsyncContent())
+        out.push_back({&view, offset, effectiveOpacity});
+
+    for (auto* child: view.getSubviews())
+    {
+        auto bounds = child->getBounds();
+        collectLinuxAsyncContent(*child,
+                                 {offset.x + bounds.x, offset.y + bounds.y},
+                                 effectiveOpacity,
+                                 out);
+    }
+}
+
+// Source-over, `source` stretched across `dest` (in the target's pixels) by
+// nearest sampling.
+void blendLinuxImage(ImageData& target,
+                     int targetWidth,
+                     int targetHeight,
+                     const Image& source,
+                     Rect dest,
+                     float opacity)
+{
+    if (!source.isValid() || dest.w <= 0.f || dest.h <= 0.f)
+        return;
+
+    auto left = std::max(0, (int) std::floor(dest.x));
+    auto top = std::max(0, (int) std::floor(dest.y));
+    auto right = std::min(targetWidth, (int) std::ceil(dest.x + dest.w));
+    auto bottom = std::min(targetHeight, (int) std::ceil(dest.y + dest.h));
+    const auto& pixels = source.pixels();
+
+    for (auto y = top; y < bottom; ++y)
+    {
+        auto sy = std::clamp((int) ((y + 0.5f - dest.y) * source.height() / dest.h),
+                             0,
+                             source.height() - 1);
+
+        for (auto x = left; x < right; ++x)
+        {
+            auto sx =
+                std::clamp((int) ((x + 0.5f - dest.x) * source.width() / dest.w),
+                           0,
+                           source.width() - 1);
+
+            const auto* from =
+                pixels.data() + ((std::size_t) sy * source.width() + sx) * 4;
+            auto* to = target.data() + ((std::size_t) y * targetWidth + x) * 4;
+
+            auto alpha = from[3] / 255.f * opacity;
+            auto below = to[3] / 255.f;
+            auto outAlpha = alpha + below * (1.f - alpha);
+
+            for (auto channel = 0; channel < 3; ++channel)
+            {
+                auto mixed = outAlpha > 0.f ? (from[channel] * alpha
+                                               + to[channel] * below * (1.f - alpha))
+                                                  / outAlpha
+                                            : 0.f;
+                to[channel] =
+                    (std::uint8_t) std::lround(std::clamp(mixed, 0.f, 255.f));
+            }
+
+            to[3] = (std::uint8_t) std::lround(outAlpha * 255.f);
+        }
+    }
+}
+
+struct LinuxAsyncComposite
+{
+    ImageData pixels;
+    int width = 0;
+    int height = 0;
+    int remaining = 0;
+    Threads::AsyncPromise<Image> promise;
+};
+} // namespace
+
 // No compositing pass: a plain View snapshots as an invalid Image.
 Image View::renderToImage(float scale)
 {
@@ -565,25 +617,73 @@ Image View::renderToImage(float scale)
     return renderNativeContent(resolvedScale);
 }
 
+// The synchronous image, with every embedded web view's snapshot laid over it
+// at its place in the subtree.
 Threads::Async<Image> View::renderToImageAsync(float scale)
 {
-    auto promise = Threads::AsyncPromise<Image> {};
-    auto result = promise.get();
+    auto resolvedScale = scale > 0.0f ? scale : linuxDefaultBackingScale;
+    auto state = std::make_shared<LinuxAsyncComposite>();
+    auto result = state->promise.get();
 
-    // The async form exists for embedded web content, which Linux has none of.
-    promise.resolve(renderToImage(scale));
+    auto targets = std::vector<LinuxAsyncTarget> {};
+    collectLinuxAsyncContent(*this, {0.f, 0.f}, 1.f, targets);
+
+    auto base = renderToImage(resolvedScale);
+
+    if (targets.empty())
+    {
+        state->promise.resolve(base);
+        return result;
+    }
+
+    auto bounds = getLocalBounds();
+    state->width = std::max(1, (int) std::lround(bounds.w * resolvedScale));
+    state->height = std::max(1, (int) std::lround(bounds.h * resolvedScale));
+
+    if (base.isValid() && base.width() == state->width
+        && base.height() == state->height)
+        state->pixels = base.pixels();
+    else
+        state->pixels.resize(state->width * state->height * 4);
+
+    state->remaining = (int) targets.size();
+
+    for (auto& target: targets)
+    {
+        auto viewBounds = target.view->getBounds();
+        auto dest = Rect {target.offset.x * resolvedScale,
+                          target.offset.y * resolvedScale,
+                          viewBounds.w * resolvedScale,
+                          viewBounds.h * resolvedScale};
+
+        target.view->captureAsyncContent(
+            resolvedScale,
+            [state, dest, opacity = target.opacity](Image image)
+            {
+                blendLinuxImage(state->pixels,
+                                state->width,
+                                state->height,
+                                image,
+                                dest,
+                                opacity);
+
+                if (--state->remaining == 0)
+                    state->promise.resolve(Image {
+                        state->width, state->height, std::move(state->pixels)});
+            });
+    }
 
     return result;
 }
 
 void View::viewAdded(View& view)
 {
-    waylandSyncViewSurfaces(view);
+    linuxSyncViewSurfaces(view);
 }
 
 void View::viewRemoved(View& view)
 {
-    waylandReleaseViewSurfaceTree(view);
+    linuxReleaseViewSurfaceTree(view);
 }
 
 } // namespace eacp::Graphics

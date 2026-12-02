@@ -1,4 +1,7 @@
 #include "ImageConversion-macOS.h"
+#include "../Image/Image.h"
+
+#include <cstring>
 
 namespace eacp::Graphics
 {

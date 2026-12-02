@@ -1,21 +1,26 @@
 #include "../Common.h"
 
 #include "VulkanContext.h"
+#include "VulkanSurface.h"
 #include "VulkanTypes.h"
 
 #include "../Codegen/UniformLayout.h"
 #include "../Spirv/SpirvCompiler.h"
 
+#include <eacp/Core/Platform/Platform.h>
+#include <eacp/Core/Threads/Mutex.h>
 #include <eacp/Core/Threads/ThreadUtils.h>
 #include <eacp/Core/Utils/Environment.h>
+#include <eacp/Core/Utils/FilePath.h>
+#include <eacp/Core/Utils/Singleton.h>
+#include <eacp/Core/Utils/Strings.h>
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <functional>
-#include <thread>
 
 #include <unistd.h>
 
@@ -42,35 +47,34 @@ std::size_t roundUpTo(std::size_t value, std::size_t alignment)
     return alignment == 0 ? value : (value + alignment - 1) / alignment * alignment;
 }
 
-// Whether an EACP_VK_* environment switch is set to anything but "0".
-bool vulkanEnvironmentFlag(const char* name)
-{
-    const auto value = getEnvValue(name);
-    return !value.empty() && value != "0";
-}
-
 // EACP_VK_SOFTWARE=1 takes a CPU device over the hardware one.
 bool prefersSoftwareDevice()
 {
-    return vulkanEnvironmentFlag("EACP_VK_SOFTWARE");
+    return getEnvFlag("EACP_VK_SOFTWARE");
+}
+
+// EACP_VK_RENDER_PASSES=1 runs a 1.3 device on the render-pass path a 1.1 one takes.
+bool forcesRenderPasses()
+{
+    return getEnvFlag("EACP_VK_RENDER_PASSES");
 }
 
 // EACP_VK_VALIDATION=1 turns on the validation layer and a logging messenger.
 bool wantsValidation()
 {
-    return vulkanEnvironmentFlag("EACP_VK_VALIDATION");
-}
-
-std::uint64_t currentThreadId()
-{
-    return static_cast<std::uint64_t>(
-        std::hash<std::thread::id> {}(std::this_thread::get_id()));
+    return getEnvFlag("EACP_VK_VALIDATION");
 }
 
 // $XDG_CACHE_HOME/eacp, and $HOME/.cache/eacp where the first is unset. Empty
 // when neither is, which turns the pipeline cache off rather than guessing.
 std::string vulkanCacheDirectory()
 {
+    if constexpr (Platform::isAndroid())
+    {
+        const auto cache = FilePath::cacheDirectory();
+        return cache.empty() ? std::string {} : (cache / "eacp").str();
+    }
+
     const auto xdg = getEnvValue("XDG_CACHE_HOME");
 
     if (!xdg.empty())
@@ -84,21 +88,6 @@ std::string vulkanCacheDirectory()
     return home + "/.cache/eacp";
 }
 
-std::string toHex(const std::uint8_t* bytes, int count)
-{
-    constexpr auto digits = "0123456789abcdef";
-
-    auto text = std::string {};
-
-    for (auto i = 0; i < count; ++i)
-    {
-        text += digits[bytes[i] >> 4];
-        text += digits[bytes[i] & 0xf];
-    }
-
-    return text;
-}
-
 // Keyed by the driver's own cache UUID, so a driver update writes a new file
 // rather than fighting over one.
 std::string vulkanPipelineCachePath(const VkPhysicalDeviceProperties& forProperties)
@@ -109,7 +98,7 @@ std::string vulkanPipelineCachePath(const VkPhysicalDeviceProperties& forPropert
         return {};
 
     return directory + "/pipelines-"
-           + toHex(forProperties.pipelineCacheUUID, VK_UUID_SIZE) + ".bin";
+           + Strings::toHex(forProperties.pipelineCacheUUID) + ".bin";
 }
 
 Vector<std::byte> readFileBytes(const std::string& path)
@@ -297,24 +286,36 @@ VKAPI_ATTR VkBool32 VKAPI_CALL
     return VK_FALSE;
 }
 
-// The floor the backend is written against, on top of Vulkan 1.3 core.
+// The floor the backend is written against: Vulkan 1.3 core, or 1.1 with extensions.
 struct RequiredFeatures
 {
     bool timelineSemaphore = false;
     bool descriptorBindingPartiallyBound = false;
     bool synchronization2 = false;
-    bool dynamicRendering = false;
+    bool rendering = false;
     bool shaderStorageImageWriteWithoutFormat = false;
 
     bool allPresent() const
     {
         return timelineSemaphore && descriptorBindingPartiallyBound
-               && synchronization2 && dynamicRendering
+               && synchronization2 && rendering
                && shaderStorageImageWriteWithoutFormat;
     }
 };
 
-RequiredFeatures probeFeatures(VkPhysicalDevice candidate)
+bool reachesCoreFloor(std::uint32_t apiVersion)
+{
+    return apiVersion >= VK_API_VERSION_1_3;
+}
+
+constexpr auto floorExtensions =
+    std::array {VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
+                VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME,
+                VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME,
+                VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME,
+                VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME};
+
+RequiredFeatures probeCoreFeatures(VkPhysicalDevice candidate)
 {
     VkPhysicalDeviceVulkan13Features features13 = {};
     features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
@@ -334,11 +335,162 @@ RequiredFeatures probeFeatures(VkPhysicalDevice candidate)
     required.descriptorBindingPartiallyBound =
         features12.descriptorBindingPartiallyBound == VK_TRUE;
     required.synchronization2 = features13.synchronization2 == VK_TRUE;
-    required.dynamicRendering = features13.dynamicRendering == VK_TRUE;
+    required.rendering = features13.dynamicRendering == VK_TRUE;
     required.shaderStorageImageWriteWithoutFormat =
         features.features.shaderStorageImageWriteWithoutFormat == VK_TRUE;
 
     return required;
+}
+
+// A feature struct is only filled in for an extension the device offers, so
+// the extensions are checked first.
+RequiredFeatures probeExtensionFeatures(VkPhysicalDevice candidate)
+{
+    for (const auto* name: floorExtensions)
+        if (!hasDeviceExtension(candidate, name))
+            return {};
+
+    VkPhysicalDeviceSynchronization2FeaturesKHR synchronization2 = {};
+    synchronization2.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR;
+
+    VkPhysicalDeviceTimelineSemaphoreFeaturesKHR timeline = {};
+    timeline.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES_KHR;
+    timeline.pNext = &synchronization2;
+
+    VkPhysicalDeviceDescriptorIndexingFeaturesEXT indexing = {};
+    indexing.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES_EXT;
+    indexing.pNext = &timeline;
+
+    VkPhysicalDeviceFeatures2 features = {};
+    features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    features.pNext = &indexing;
+
+    vkGetPhysicalDeviceFeatures2(candidate, &features);
+
+    auto required = RequiredFeatures {};
+    required.timelineSemaphore = timeline.timelineSemaphore == VK_TRUE;
+    required.descriptorBindingPartiallyBound =
+        indexing.descriptorBindingPartiallyBound == VK_TRUE;
+    required.synchronization2 = synchronization2.synchronization2 == VK_TRUE;
+    required.rendering = true;
+    required.shaderStorageImageWriteWithoutFormat =
+        features.features.shaderStorageImageWriteWithoutFormat == VK_TRUE;
+
+    return required;
+}
+
+RequiredFeatures probeFeatures(VkPhysicalDevice candidate, std::uint32_t apiVersion)
+{
+    return reachesCoreFloor(apiVersion) ? probeCoreFeatures(candidate)
+                                        : probeExtensionFeatures(candidate);
+}
+
+bool probeDrawIndirectCount(VkPhysicalDevice candidate, bool coreFloor)
+{
+    if (!coreFloor)
+        return hasDeviceExtension(candidate,
+                                  VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME);
+
+    VkPhysicalDeviceVulkan12Features features12 = {};
+    features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+
+    VkPhysicalDeviceFeatures2 features = {};
+    features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    features.pNext = &features12;
+
+    vkGetPhysicalDeviceFeatures2(candidate, &features);
+
+    return features12.drawIndirectCount == VK_TRUE;
+}
+
+// glslang writes gl_Layer from a vertex shader as the ShaderLayer capability
+// at SPIR-V 1.5 and up, which is the core floor's shaderOutputLayer, and as
+// SPV_EXT_shader_viewport_index_layer below it, which is the extension.
+bool probeLayeredRendering(VkPhysicalDevice candidate, bool coreFloor)
+{
+    if (!coreFloor)
+        return hasDeviceExtension(candidate,
+                                  VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME);
+
+    VkPhysicalDeviceVulkan12Features features12 = {};
+    features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+
+    VkPhysicalDeviceFeatures2 features = {};
+    features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    features.pNext = &features12;
+
+    vkGetPhysicalDeviceFeatures2(candidate, &features);
+
+    return features12.shaderOutputLayer == VK_TRUE;
+}
+
+// f16 arithmetic and f16 storage buffers, which the EDSL's Half needs together:
+// a HalfInputBuffer is a float16_t array under GL_EXT_shader_16bit_storage.
+// Below 1.2 the arithmetic is VK_KHR_shader_float16_int8's; the 16-bit storage
+// feature is core from 1.1 on.
+bool probeShaderFloat16(VkPhysicalDevice candidate, bool coreFloor)
+{
+    if (!coreFloor
+        && !hasDeviceExtension(candidate, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME))
+        return false;
+
+    VkPhysicalDeviceShaderFloat16Int8Features float16 = {};
+    float16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+
+    VkPhysicalDevice16BitStorageFeatures storage16 = {};
+    storage16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+    storage16.pNext = &float16;
+
+    VkPhysicalDeviceFeatures2 features = {};
+    features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    features.pNext = &storage16;
+
+    vkGetPhysicalDeviceFeatures2(candidate, &features);
+
+    return float16.shaderFloat16 == VK_TRUE
+           && storage16.storageBuffer16BitAccess == VK_TRUE;
+}
+
+bool aliasDrawIndirectCount()
+{
+    vkCmdDrawIndirectCount = vkCmdDrawIndirectCountKHR;
+    vkCmdDrawIndexedIndirectCount = vkCmdDrawIndexedIndirectCountKHR;
+
+    return vkCmdDrawIndirectCount != nullptr
+           && vkCmdDrawIndexedIndirectCount != nullptr;
+}
+
+// VK_KHR_spirv_1_4 needs VK_KHR_shader_float_controls below 1.2.
+bool offersSpirv14(VkPhysicalDevice candidate)
+{
+    return hasDeviceExtension(candidate, VK_KHR_SPIRV_1_4_EXTENSION_NAME)
+           && hasDeviceExtension(candidate,
+                                 VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME);
+}
+
+// The KHR structures and flags are the core ones; only the entry points differ.
+bool aliasExtensionEntryPoints()
+{
+    vkCmdPipelineBarrier2 = vkCmdPipelineBarrier2KHR;
+    vkCmdWriteTimestamp2 = vkCmdWriteTimestamp2KHR;
+    vkQueueSubmit2 = vkQueueSubmit2KHR;
+    vkWaitSemaphores = vkWaitSemaphoresKHR;
+    vkGetSemaphoreCounterValue = vkGetSemaphoreCounterValueKHR;
+    vkCreateRenderPass2 = vkCreateRenderPass2KHR;
+
+    return vkCmdPipelineBarrier2 != nullptr && vkCmdWriteTimestamp2 != nullptr
+           && vkQueueSubmit2 != nullptr && vkWaitSemaphores != nullptr
+           && vkGetSemaphoreCounterValue != nullptr
+           && vkCreateRenderPass2 != nullptr;
+}
+
+std::string apiVersionText(std::uint32_t version)
+{
+    return std::to_string(VK_API_VERSION_MAJOR(version)) + "."
+           + std::to_string(VK_API_VERSION_MINOR(version));
 }
 
 int findQueueFamily(VkPhysicalDevice candidate)
@@ -436,11 +588,11 @@ bool makePipelineLayouts(VkDevice device,
     return false;
 }
 
-// Decoded from the index, which must agree with samplingIndex's packing.
 VkSampler makeSampler(VkDevice device, int index)
 {
-    const auto linear = (index & 2) != 0;
-    const auto repeat = (index & 1) != 0;
+    const auto sampling = samplingConfiguration(index);
+    const auto linear = sampling.filter == TextureFilter::Linear;
+    const auto repeat = sampling.addressMode == TextureAddressMode::Repeat;
 
     const auto filter = linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     const auto address = repeat ? VK_SAMPLER_ADDRESS_MODE_REPEAT
@@ -457,6 +609,12 @@ VkSampler makeSampler(VkDevice device, int index)
     info.addressModeW = address;
     info.maxLod = VK_LOD_CLAMP_NONE;
     info.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+
+    if (sampling.compare == TextureCompare::LessEqual)
+    {
+        info.compareEnable = VK_TRUE;
+        info.compareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+    }
 
     auto sampler = VkSampler {VK_NULL_HANDLE};
 
@@ -479,6 +637,7 @@ VulkanTextureBindings spirvTextureBindings(const Vector<std::uint32_t>& words,
         return bindings;
 
     constexpr auto opTypeImage = std::uint32_t {25};
+    constexpr auto opTypeSampler = std::uint32_t {26};
     constexpr auto opTypeSampledImage = std::uint32_t {27};
     constexpr auto opTypePointer = std::uint32_t {32};
     constexpr auto opVariable = std::uint32_t {59};
@@ -499,7 +658,8 @@ VulkanTextureBindings spirvTextureBindings(const Vector<std::uint32_t>& words,
         unknown,
         sampledImage, // OpTypeSampledImage: a combined image sampler
         storageImage, // OpTypeImage with Sampled = 2
-        readImage // OpTypeImage with Sampled = 1, unpaired
+        readImage, // OpTypeImage with Sampled = 1, unpaired
+        sampler // OpTypeSampler: a sampler binding of its own
     };
 
     auto kinds = Vector<IdKind> {};
@@ -553,6 +713,11 @@ VulkanTextureBindings spirvTextureBindings(const Vector<std::uint32_t>& words,
         {
             kinds[static_cast<int>(words[index + 1])] = IdKind::sampledImage;
         }
+        else if (opcode == opTypeSampler && wordCount >= 2
+                 && inRange(words[index + 1]))
+        {
+            kinds[static_cast<int>(words[index + 1])] = IdKind::sampler;
+        }
         else if (opcode == opTypePointer && wordCount >= 4
                  && inRange(words[index + 1]))
         {
@@ -592,12 +757,67 @@ VulkanTextureBindings spirvTextureBindings(const Vector<std::uint32_t>& words,
                 bindings.add(slot, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
                 break;
 
+            case IdKind::sampler:
+                bindings.add(slot, VK_DESCRIPTOR_TYPE_SAMPLER);
+                break;
+
             case IdKind::unknown:
                 break;
         }
     }
 
     return bindings;
+}
+
+void CommandContext::rewindUploads()
+{
+    for (auto& chunk: uploads)
+        chunk.used = 0;
+
+    uploadCursor = 0;
+}
+
+bool VulkanShared::supportsSamplerAnisotropy() const
+{
+    return features.samplerAnisotropy == VK_TRUE;
+}
+
+bool VulkanShared::supportsMultiDrawIndirect() const
+{
+    return features.multiDrawIndirect == VK_TRUE;
+}
+
+bool VulkanShared::supportsIndirectCount() const
+{
+    return indirectCountSupported;
+}
+
+bool VulkanShared::supportsPreciseOcclusionQueries() const
+{
+    return features.occlusionQueryPrecise == VK_TRUE;
+}
+
+bool VulkanShared::supportsLayeredRendering() const
+{
+    return layeredRenderingSupported;
+}
+
+bool VulkanShared::supportsShaderFloat16() const
+{
+    return shaderFloat16Supported;
+}
+
+bool VulkanShared::supportsSampleRateShading() const
+{
+    return features.sampleRateShading == VK_TRUE;
+}
+
+VkSampler VulkanShared::getSampler(const TextureSampling& sampling) const
+{
+    if (device == VK_NULL_HANDLE)
+        return VK_NULL_HANDLE;
+
+    return samplers[samplingIndex(sampling)];
 }
 
 VulkanShared::VulkanShared()
@@ -629,6 +849,8 @@ VulkanShared::~VulkanShared()
             if (layouts.setLayout != VK_NULL_HANDLE)
                 vkDestroyDescriptorSetLayout(device, layouts.setLayout, nullptr);
         }
+
+        renderPasses.destroyAll(device);
 
         vkDestroyDevice(device, nullptr);
     }
@@ -681,9 +903,9 @@ bool VulkanShared::createInstance()
 
     if (vkEnumerateInstanceVersion == nullptr
         || vkEnumerateInstanceVersion(&loaderVersion) != VK_SUCCESS
-        || loaderVersion < VK_API_VERSION_1_3)
+        || loaderVersion < VK_API_VERSION_1_1)
     {
-        LOG("Vulkan: the loader is below 1.3; no device will be created");
+        LOG("Vulkan: the loader is below 1.1; no device will be created");
         return false;
     }
 
@@ -691,7 +913,9 @@ bool VulkanShared::createInstance()
     application.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     application.pApplicationName = "eacp";
     application.pEngineName = "eacp";
-    application.apiVersion = VK_API_VERSION_1_3;
+    // A device below this still works under it; the device's own version is
+    // what bounds what may be called on it.
+    application.apiVersion = std::min(loaderVersion, VK_API_VERSION_1_3);
 
     auto layers = Vector<const char*> {};
     auto extensions = Vector<const char*> {};
@@ -708,15 +932,23 @@ bool VulkanShared::createInstance()
             extensions.add(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
     }
 
-    // Asked for rather than required: a headless ICD offers neither.
-    const auto surfaceOffered =
-        hasInstanceExtension(VK_KHR_SURFACE_EXTENSION_NAME)
-        && hasInstanceExtension(VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME);
+    // Asked for rather than required: a headless ICD offers none of them. The
+    // window systems are independent - a driver may carry any of them.
+    auto windowSystemsOffered = Vector<const char*> {};
+
+    for (const auto* name: windowSystemSurfaceExtensions())
+        if (hasInstanceExtension(name))
+            windowSystemsOffered.add(name);
+
+    const auto surfaceOffered = hasInstanceExtension(VK_KHR_SURFACE_EXTENSION_NAME)
+                                && !windowSystemsOffered.empty();
 
     if (surfaceOffered)
     {
         extensions.add(VK_KHR_SURFACE_EXTENSION_NAME);
-        extensions.add(VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME);
+
+        for (const auto* name: windowSystemsOffered)
+            extensions.add(name);
     }
 
     VkInstanceCreateInfo info = {};
@@ -776,11 +1008,23 @@ bool VulkanShared::selectPhysicalDevice()
         VkPhysicalDeviceProperties candidateProperties = {};
         vkGetPhysicalDeviceProperties(candidate, &candidateProperties);
 
-        if (candidateProperties.apiVersion < VK_API_VERSION_1_3)
-            continue;
-
-        if (!probeFeatures(candidate).allPresent())
+        if (candidateProperties.apiVersion < VK_API_VERSION_1_1)
         {
+            LOG("Vulkan: ",
+                candidateProperties.deviceName,
+                " offers API ",
+                apiVersionText(candidateProperties.apiVersion),
+                "; eacp needs 1.1, so it is skipped");
+            continue;
+        }
+
+        if (!probeFeatures(candidate, candidateProperties.apiVersion).allPresent())
+        {
+            LOG("Vulkan: ",
+                candidateProperties.deviceName,
+                " (API ",
+                apiVersionText(candidateProperties.apiVersion),
+                ") lacks part of the feature set eacp needs, so it is skipped");
             sawIncompleteDevice = true;
             continue;
         }
@@ -808,8 +1052,9 @@ bool VulkanShared::selectPhysicalDevice()
     if (best == VK_NULL_HANDLE)
     {
         if (sawIncompleteDevice)
-            LOG("Vulkan: no device offers the 1.3 feature set eacp needs "
-                "(timeline semaphores, synchronization2, dynamic rendering, "
+            LOG("Vulkan: no device offers the feature set eacp needs "
+                "(timeline semaphores, synchronization2, dynamic rendering or "
+                "VK_KHR_create_renderpass2 with VK_KHR_depth_stencil_resolve, "
                 "partially bound descriptors, format-less storage image writes)");
 
         return false;
@@ -826,6 +1071,26 @@ bool VulkanShared::selectPhysicalDevice()
 
     depthResolvesBySampleZero = queryDepthResolvesBySampleZero(physicalDevice);
 
+    coreFloor = reachesCoreFloor(properties.apiVersion);
+    renderPassPath = !coreFloor || forcesRenderPasses();
+    indirectCountSupported = probeDrawIndirectCount(physicalDevice, coreFloor);
+    layeredRenderingSupported = probeLayeredRendering(physicalDevice, coreFloor);
+    shaderFloat16Supported = probeShaderFloat16(physicalDevice, coreFloor);
+
+    if (coreFloor)
+        spirvTarget = Spirv::Target::vulkan13Spirv16;
+    else if (offersSpirv14(physicalDevice))
+        spirvTarget = Spirv::Target::vulkan11Spirv14;
+    else
+        spirvTarget = Spirv::Target::vulkan11Spirv13;
+
+    LOG("Vulkan: ",
+        adapterName,
+        " (API ",
+        apiVersionText(properties.apiVersion),
+        coreFloor ? ", core 1.3" : ", 1.3 features through extensions",
+        renderPassPath ? ", render passes)" : ", dynamic rendering)");
+
     return true;
 }
 
@@ -839,25 +1104,93 @@ bool VulkanShared::createDevice()
     queueInfo.queueCount = 1;
     queueInfo.pQueuePriorities = &priority;
 
-    // Exactly the five probeFeatures asked about.
+    // f16 storage, chained on either path where probeShaderFloat16 found it;
+    // the arithmetic is Vulkan 1.2's shaderFloat16 on the core floor and the
+    // extension's structure below it, which may not sit beside the 1.2 one.
+    VkPhysicalDevice16BitStorageFeatures storage16 = {};
+    storage16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+    storage16.storageBuffer16BitAccess = VK_TRUE;
+
+    VkPhysicalDeviceShaderFloat16Int8Features float16 = {};
+    float16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+    float16.pNext = &storage16;
+    float16.shaderFloat16 = VK_TRUE;
+
+    // The five probeFeatures asked about, plus demotion: every 1.3 device has
+    // it, and glslang lowers GLSL's discard to it when targeting SPIR-V 1.6.
     VkPhysicalDeviceVulkan13Features features13 = {};
     features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    features13.pNext = shaderFloat16Supported ? &storage16 : nullptr;
     features13.synchronization2 = VK_TRUE;
     features13.dynamicRendering = VK_TRUE;
+    features13.shaderDemoteToHelperInvocation = VK_TRUE;
 
     VkPhysicalDeviceVulkan12Features features12 = {};
     features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
     features12.pNext = &features13;
     features12.timelineSemaphore = VK_TRUE;
     features12.descriptorBindingPartiallyBound = VK_TRUE;
+    features12.drawIndirectCount = indirectCountSupported ? VK_TRUE : VK_FALSE;
+    features12.shaderOutputLayer = layeredRenderingSupported ? VK_TRUE : VK_FALSE;
+    features12.shaderFloat16 = shaderFloat16Supported ? VK_TRUE : VK_FALSE;
+
+    VkPhysicalDeviceSynchronization2FeaturesKHR synchronization2 = {};
+    synchronization2.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR;
+    synchronization2.pNext = shaderFloat16Supported ? &float16 : nullptr;
+    synchronization2.synchronization2 = VK_TRUE;
+
+    VkPhysicalDeviceTimelineSemaphoreFeaturesKHR timelineFeatures = {};
+    timelineFeatures.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES_KHR;
+    timelineFeatures.pNext = &synchronization2;
+    timelineFeatures.timelineSemaphore = VK_TRUE;
+
+    VkPhysicalDeviceDescriptorIndexingFeaturesEXT indexing = {};
+    indexing.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES_EXT;
+    indexing.pNext = &timelineFeatures;
+    indexing.descriptorBindingPartiallyBound = VK_TRUE;
 
     VkPhysicalDeviceFeatures2 enabled = {};
     enabled.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-    enabled.pNext = &features12;
+    enabled.pNext =
+        coreFloor ? static_cast<void*>(&features12) : static_cast<void*>(&indexing);
     enabled.features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
+    enabled.features.samplerAnisotropy = features.samplerAnisotropy;
+    enabled.features.imageCubeArray = features.imageCubeArray;
+    enabled.features.independentBlend = features.independentBlend;
+    enabled.features.multiDrawIndirect = features.multiDrawIndirect;
+    enabled.features.drawIndirectFirstInstance = features.drawIndirectFirstInstance;
+    enabled.features.occlusionQueryPrecise = features.occlusionQueryPrecise;
+    enabled.features.depthBiasClamp = features.depthBiasClamp;
+    enabled.features.sampleRateShading = features.sampleRateShading;
+    enabled.features.shaderStorageImageExtendedFormats =
+        features.shaderStorageImageExtendedFormats;
 
     // Absent rather than fatal; GPUView then stays on the off-screen path.
     auto extensions = Vector<const char*> {};
+
+    if (!coreFloor)
+    {
+        for (const auto* name: floorExtensions)
+            extensions.add(name);
+
+        if (spirvTarget == Spirv::Target::vulkan11Spirv14)
+        {
+            extensions.add(VK_KHR_SPIRV_1_4_EXTENSION_NAME);
+            extensions.add(VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME);
+        }
+
+        if (indirectCountSupported)
+            extensions.add(VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME);
+
+        if (layeredRenderingSupported)
+            extensions.add(VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME);
+
+        if (shaderFloat16Supported)
+            extensions.add(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
+    }
 
     const auto swapchainOffered =
         surfaceExtensionsEnabled
@@ -884,6 +1217,18 @@ bool VulkanShared::createDevice()
 
     // One device in the process, so the dispatch table can be volk's global one.
     volkLoadDevice(device);
+
+    if (!coreFloor && !aliasExtensionEntryPoints())
+    {
+        LOG("Vulkan: ", adapterName, " did not load its extension entry points");
+        vkDestroyDevice(device, nullptr);
+        device = VK_NULL_HANDLE;
+        return false;
+    }
+
+    if (!coreFloor && indirectCountSupported)
+        indirectCountSupported = aliasDrawIndirectCount();
+
     vkGetDeviceQueue(device, queueFamily, 0, &queue);
 
     return queue != VK_NULL_HANDLE;
@@ -897,7 +1242,7 @@ bool VulkanShared::createAllocator()
     functions.vkGetDeviceProcAddr = vkGetDeviceProcAddr;
 
     VmaAllocatorCreateInfo info = {};
-    info.vulkanApiVersion = VK_API_VERSION_1_3;
+    info.vulkanApiVersion = coreFloor ? VK_API_VERSION_1_3 : VK_API_VERSION_1_1;
     info.instance = instance;
     info.physicalDevice = physicalDevice;
     info.device = device;
@@ -907,6 +1252,7 @@ bool VulkanShared::createAllocator()
 }
 
 PipelineLayouts makeComputeLayouts(VkDevice device,
+                                   int bufferSlots,
                                    const VulkanTextureBindings& textures)
 {
     // Laid out exactly as Codegen/ShaderBindings.h prints it. Only the texture
@@ -918,7 +1264,7 @@ PipelineLayouts makeComputeLayouts(VkDevice device,
     const auto addBinding = [&](int binding, VkDescriptorType type)
     { addLayoutBinding(bindings, binding, type, VK_SHADER_STAGE_COMPUTE_BIT); };
 
-    for (auto slot = 0; slot < maxBufferSlots; ++slot)
+    for (auto slot = 0; slot < bufferSlots; ++slot)
         addBinding(vulkanComputeBufferBinding(slot),
                    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
 
@@ -951,7 +1297,7 @@ bool VulkanShared::createRenderLayouts()
 
     addBinding(vulkanUniformBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC);
 
-    for (auto slot = 0; slot < maxTextureSlots; ++slot)
+    for (auto slot = 0; slot < RenderPass::maxStageTextureSlots; ++slot)
         addBinding(vulkanTextureBinding(slot),
                    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
 
@@ -964,7 +1310,8 @@ bool VulkanShared::createRenderLayouts()
 bool VulkanShared::createComputeLayouts()
 {
     // The layout every kernel that declares no texture binds through.
-    computeLayouts = makeComputeLayouts(device, {});
+    computeLayouts =
+        makeComputeLayouts(device, vulkanComputeBufferSlots(properties.limits), {});
 
     return computeLayouts.isValid();
 }
@@ -1007,14 +1354,34 @@ void VulkanShared::savePipelineCache() const
     writeFileAtomically(vulkanPipelineCachePath(properties), blob);
 }
 
+namespace
+{
+void savePipelineCacheAtExit()
+{
+    getVulkanShared().savePipelineCache();
+}
+} // namespace
+
+// Never destroyed: a GPU view closed after main returns - from an exit handler,
+// or by a static built before it - still reaches the device after every
+// function-local static made since is gone. The pipeline cache its destructor
+// would have saved is saved by an exit handler registered as it is built, so
+// it runs exactly where that destructor did; a pipeline built after it, from an
+// exit handler registered earlier, is used but not kept.
 VulkanShared& getVulkanShared()
 {
-    static auto shared = VulkanShared();
+    static auto& shared = []() -> VulkanShared&
+    {
+        auto& created = Singleton::getImmortal<VulkanShared>();
+        std::atexit(savePipelineCacheAtExit);
+        return created;
+    }();
+
     return shared;
 }
 
 VulkanContext::VulkanContext()
-    : owningThreadId(currentThreadId())
+    : owningThreadId(Threads::currentThreadId())
 {
     createAll();
 }
@@ -1103,7 +1470,7 @@ void VulkanContext::assertOwningThread() const
 {
     const auto onOwningThread = mainThreadOwned
                                     ? Threads::isMainThread()
-                                    : currentThreadId() == owningThreadId;
+                                    : Threads::currentThreadId() == owningThreadId;
 
     assert(onOwningThread
            && "eacp: a GPU::Device belongs to the thread that made it - give "
@@ -1308,7 +1675,7 @@ std::uint64_t VulkanContext::submit(CommandContext* commands, const SubmitSync& 
     }
 
     {
-        auto lock = std::lock_guard<std::mutex> {getVulkanShared().getQueueMutex()};
+        auto lock = Threads::ScopedLock {getVulkanShared().getQueueMutex()};
 
         if (vkQueueSubmit2(getQueue(), 1, &submitInfo, VK_NULL_HANDLE) != VK_SUCCESS)
         {
@@ -1828,10 +2195,16 @@ VkDescriptorSet VulkanContext::allocateDescriptorSet(CommandContext& commands,
     // shader. The overcount is headroom, not memory.
     const VkDescriptorPoolSize sizes[] = {
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-         vulkanSetsPerDescriptorPool * static_cast<std::uint32_t>(maxBufferSlots)},
+         vulkanSetsPerDescriptorPool
+             * static_cast<std::uint32_t>(maxComputeBufferSlots)},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-         vulkanSetsPerDescriptorPool * static_cast<std::uint32_t>(maxTextureSlots)},
+         vulkanSetsPerDescriptorPool
+             * static_cast<std::uint32_t>(RenderPass::maxStageTextureSlots)},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         vulkanSetsPerDescriptorPool * static_cast<std::uint32_t>(maxTextureSlots)},
+        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         vulkanSetsPerDescriptorPool * static_cast<std::uint32_t>(maxTextureSlots)},
+        {VK_DESCRIPTOR_TYPE_SAMPLER,
          vulkanSetsPerDescriptorPool * static_cast<std::uint32_t>(maxTextureSlots)},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, vulkanSetsPerDescriptorPool}};
 

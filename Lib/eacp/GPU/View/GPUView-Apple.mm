@@ -3,10 +3,12 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 
+#include "ContinuousRenderSwitch.h"
 #include "GPUView.h"
 #include "GPUViewBacking-Apple.h"
 
 #include "../Device/Device.h"
+#include "../Device/MetalErrors-Apple.h"
 #include "../Frame/Frame.h"
 
 #include <eacp/Core/ObjC/ObjC.h>
@@ -30,12 +32,59 @@ Class getImmediateMetalLayerClass()
         "EacpImmediateMetalLayer");
     return cls;
 }
+
+// Holds a view's rendering latch for one frame and lets it go however the frame
+// ends, so a draw that throws (the Frame still commits and presents as it
+// unwinds) leaves the view able to render the next one.
+struct RenderingLatch
+{
+    explicit RenderingLatch(bool& latchToUse)
+        : latch(latchToUse)
+    {
+        latch = true;
+    }
+
+    ~RenderingLatch() { latch = false; }
+
+    RenderingLatch(const RenderingLatch&) = delete;
+    RenderingLatch& operator=(const RenderingLatch&) = delete;
+
+    bool& latch;
+};
+
+using OwnedTexture = ObjC::Ptr<NSObject<MTLTexture>>;
+
+// A private render target for an off-screen frame, owned by the caller: a
+// new... texture comes back at +1, which the Ptr adopts.
+OwnedTexture makeRenderTarget(id<MTLDevice> device,
+                              MTLPixelFormat format,
+                              NSUInteger width,
+                              NSUInteger height,
+                              NSUInteger samples)
+{
+    auto descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                                         width:width
+                                                                        height:height
+                                                                     mipmapped:NO];
+    descriptor.usage = MTLTextureUsageRenderTarget;
+    descriptor.storageMode = MTLStorageModePrivate;
+
+    if (samples > 1)
+    {
+        descriptor.textureType = MTLTextureType2DMultisample;
+        descriptor.sampleCount = samples;
+    }
+
+    return OwnedTexture {[device newTextureWithDescriptor:descriptor]};
+}
 } // namespace
 
 struct GPUView::Native
 {
     explicit Native(GPUView& viewToUse)
         : view(viewToUse)
+        , continuousSwitch([this] { startDisplayLink(); },
+                           [this] { stopDisplayLink(); })
     {
         metalLayer = [[getImmediateMetalLayerClass() alloc] init];
 
@@ -43,19 +92,21 @@ struct GPUView::Native
         metalLayer.get().device = metalDevice;
         metalLayer.get().pixelFormat = MTLPixelFormatBGRA8Unorm;
         metalLayer.get().framebufferOnly = YES;
-
-        // Present the drawable inside the current CATransaction so new content
-        // lands atomically with the layer's new size during live resize, rather
-        // than the old drawable being stretched until the next async present.
-        metalLayer.get().presentsWithTransaction = YES;
-
         metalLayer.get().maximumDrawableCount = framesInFlight;
+
+        // Bounds the wait for a free drawable to one second, so a layer the
+        // compositor stopped taking frames from cannot hold the main thread.
+        metalLayer.get().allowsNextDrawableTimeout = YES;
 
         auto base = (__bridge CALayer*) view.getNativeLayer();
         [base addSublayer:metalLayer.get()];
     }
 
-    ~Native() { [metalLayer.get() removeFromSuperlayer]; }
+    ~Native()
+    {
+        stopObservingWindowVisibility();
+        [metalLayer.get() removeFromSuperlayer];
+    }
 
     void updateSize()
     {
@@ -150,21 +201,85 @@ struct GPUView::Native
         depthTexture = [metalDevice newTextureWithDescriptor:textureDescriptor];
     }
 
-    void startContinuous()
+    void setContinuous(bool shouldRun)
     {
-        if (displayLink == nullptr)
+        if (shouldRun)
         {
-            displayLink = makeOwned<Threads::DisplayLink>(
-                [this](Threads::FrameTime time)
-                {
-                    view.update(time);
-                    view.renderNow();
-                });
-            displayLink->setMaxFps(maxFps);
+            startObservingWindowVisibility();
+            refreshWindowVisibility();
         }
+
+        if (!shouldRun)
+            stopObservingWindowVisibility();
+
+        continuousSwitch.setRequested(shouldRun);
     }
 
-    void stopContinuous() { displayLink = nullptr; }
+    void startDisplayLink()
+    {
+        if (displayLink != nullptr)
+            return;
+
+        displayLink = makeOwned<Threads::DisplayLink>(
+            [this](Threads::FrameTime time) { displayLinkTicked(time); });
+        displayLink->setMaxFps(maxFps);
+    }
+
+    void stopDisplayLink() { displayLink = nullptr; }
+
+    void displayLinkTicked(Threads::FrameTime time)
+    {
+        const auto visibility = platformViewVisibility(view);
+
+        if (visibility == ViewVisibility::WindowNotVisible)
+        {
+            continuousSwitch.setWindowVisible(false);
+            return;
+        }
+
+        if (visibility == ViewVisibility::ViewHidden)
+            return;
+
+        view.update(time);
+
+        renderingFromDisplayLink = true;
+        view.renderNow();
+        renderingFromDisplayLink = false;
+    }
+
+    void refreshWindowVisibility()
+    {
+        const auto visibility = platformViewVisibility(view);
+        continuousSwitch.setWindowVisible(visibility
+                                          != ViewVisibility::WindowNotVisible);
+    }
+
+    void startObservingWindowVisibility()
+    {
+        if (visibilityObserver != nullptr)
+            return;
+
+        visibilityObserver =
+            platformObserveWindowVisibility([this] { refreshWindowVisibility(); });
+    }
+
+    void stopObservingWindowVisibility()
+    {
+        if (visibilityObserver == nullptr)
+            return;
+
+        platformStopObservingWindowVisibility(visibilityObserver);
+        visibilityObserver = nullptr;
+    }
+
+    // A display-link frame presents asynchronously, so a window the compositor
+    // is not scheduling cannot block the main thread on it. Every other frame,
+    // and every frame of a live resize, presents inside the CATransaction so
+    // new content lands with the layer's new size.
+    bool shouldPresentWithTransaction()
+    {
+        return !renderingFromDisplayLink || platformIsInLiveResize(view);
+    }
 
     GPUView& view;
     int sampleCount = 4;
@@ -175,6 +290,12 @@ struct GPUView::Native
     // latency rather than saving it. See GPUView::setFramesInFlight.
     int framesInFlight = 3;
     bool continuous = false;
+    bool transparent = false;
+    bool renderingFromDisplayLink = false;
+
+    // Set while a frame of this view is open, so one nested in it on the same
+    // view is refused rather than taking a second drawable of the layer.
+    bool rendering = false;
     bool depthEnabled = false;
     bool stencilEnabled = false;
 
@@ -186,6 +307,8 @@ struct GPUView::Native
     ObjC::Ptr<NSObject<MTLTexture>> msaaTexture;
     ObjC::Ptr<NSObject<MTLTexture>> depthTexture;
     OwningPointer<Threads::DisplayLink> displayLink;
+    ContinuousRenderSwitch continuousSwitch;
+    void* visibilityObserver = nullptr;
 };
 
 GPUView::GPUView()
@@ -241,16 +364,22 @@ bool GPUView::hasStencil() const
 void GPUView::setContinuous(bool continuous)
 {
     impl->continuous = continuous;
-
-    if (continuous)
-        impl->startContinuous();
-    else
-        impl->stopContinuous();
+    impl->setContinuous(continuous);
 }
 
 bool GPUView::isContinuous() const
 {
     return impl->continuous;
+}
+
+void GPUView::setReadableDrawable(bool readable)
+{
+    impl->metalLayer.get().framebufferOnly = readable ? NO : YES;
+}
+
+bool GPUView::hasReadableDrawable() const
+{
+    return impl->metalLayer.get().framebufferOnly == NO;
 }
 
 void GPUView::setMaxFps(int fps)
@@ -279,12 +408,24 @@ int GPUView::framesInFlight() const
     return impl->framesInFlight;
 }
 
+void GPUView::setTransparent(bool shouldBeTransparent)
+{
+    impl->transparent = shouldBeTransparent;
+    impl->metalLayer.get().opaque = !shouldBeTransparent;
+}
+
+bool GPUView::isTransparent() const
+{
+    return impl->transparent;
+}
+
 // Serves both events: the drawable follows the new bounds or the new scale, and
 // updateSize() fires onBackingScaleChanged for itself when the scale is what
 // moved.
 void GPUView::resizeStarted()
 {
     impl->updateSize();
+    impl->refreshWindowVisibility();
 }
 
 void GPUView::resizeFinished()
@@ -315,30 +456,42 @@ void GPUView::paint(Graphics::Context& context)
     if (context.isSnapshot())
         return;
 
+    impl->refreshWindowVisibility();
     renderNow();
 }
 
 void GPUView::renderNow()
 {
+    renderFrame([this](Frame& frame) { render(frame); });
+}
+
+bool GPUView::renderFrame(const std::function<void(Frame&)>& draw)
+{
     auto* layer = impl->metalLayer.get();
 
-    if (layer.drawableSize.width <= 0)
-        return;
+    if (impl->rendering || layer.drawableSize.width <= 0)
+        return false;
+
+    layer.presentsWithTransaction = impl->shouldPresentWithTransaction();
 
     @autoreleasepool
     {
         id<CAMetalDrawable> drawable = [layer nextDrawable];
 
         if (drawable == nil)
-            return;
+            return false;
+
+        auto latch = RenderingLatch {impl->rendering};
 
         auto frame = Frame(Device::shared(),
                            (__bridge void*) drawable,
                            (__bridge void*) impl->msaaTexture.get(),
                            (__bridge void*) impl->depthTexture.get(),
                            backingScale());
-        render(frame);
+        draw(frame);
     }
+
+    return true;
 }
 
 Graphics::Image GPUView::renderNativeContent(float scale)
@@ -357,37 +510,29 @@ Graphics::Image GPUView::renderNativeContent(float scale)
     {
         auto makeTarget = [&](MTLPixelFormat format, bool multisample)
         {
-            auto descriptor = [MTLTextureDescriptor
-                texture2DDescriptorWithPixelFormat:format
-                                             width:pixelWidth
-                                            height:pixelHeight
-                                         mipmapped:NO];
-            descriptor.usage = MTLTextureUsageRenderTarget;
-            descriptor.storageMode = MTLStorageModePrivate;
-
-            if (multisample)
-            {
-                descriptor.textureType = MTLTextureType2DMultisample;
-                descriptor.sampleCount = samples;
-            }
-
-            return [device newTextureWithDescriptor:descriptor];
+            return makeRenderTarget(device,
+                                    format,
+                                    pixelWidth,
+                                    pixelHeight,
+                                    multisample ? samples : 1);
         };
 
         // The resolve/store target is single-sampled; content renders into the
         // MSAA texture and resolves into it, mirroring the on-screen path.
-        auto colorTexture = makeTarget(MTLPixelFormatBGRA8Unorm, false);
-        auto msaaTexture =
-            samples > 1 ? makeTarget(MTLPixelFormatBGRA8Unorm, true) : nil;
-        auto depthTexture = impl->depthEnabled
+        auto ownedColor = makeTarget(MTLPixelFormatBGRA8Unorm, false);
+        auto ownedMultisample = samples > 1
+                                    ? makeTarget(MTLPixelFormatBGRA8Unorm, true)
+                                    : OwnedTexture {};
+        auto ownedDepth = impl->depthEnabled
                               ? makeTarget(impl->depthAttachmentFormat(),
                                            samples > 1)
-                              : nil;
+                              : OwnedTexture {};
+        auto colorTexture = (id<MTLTexture>) ownedColor.get();
 
         {
             auto target = OffscreenTarget {(__bridge void*) colorTexture,
-                                           (__bridge void*) msaaTexture,
-                                           (__bridge void*) depthTexture};
+                                           (__bridge void*) ownedMultisample.get(),
+                                           (__bridge void*) ownedDepth.get()};
             auto frame = Frame(Device::shared(), target, scale);
 
             // Rendered as a view of this scale: a snapshot at 1x on a 2x
@@ -402,11 +547,14 @@ Graphics::Image GPUView::renderNativeContent(float scale)
         // Copy the private colour texture into a shared buffer so the CPU can
         // read it (robust across unified and discrete GPUs).
         auto rowBytes = (NSUInteger) pixelWidth * 4;
-        auto readback = [device newBufferWithLength:rowBytes * pixelHeight
-                                            options:MTLResourceStorageModeShared];
+        auto ownedReadback = ObjC::Ptr<NSObject<MTLBuffer>> {
+            [device newBufferWithLength:rowBytes * pixelHeight
+                                options:MTLResourceStorageModeShared]};
+        auto readback = (id<MTLBuffer>) ownedReadback.get();
 
         auto queue = (__bridge id<MTLCommandQueue>) Device::shared().nativeQueue();
         auto commandBuffer = [queue commandBuffer];
+        Detail::reportFailureOf(commandBuffer);
         auto blit = [commandBuffer blitCommandEncoder];
         [blit copyFromTexture:colorTexture
                      sourceSlice:0
@@ -490,41 +638,31 @@ bool GPUView::renderNativeContentToTarget(void* nativeTarget, float)
         colorDescriptor.usage = MTLTextureUsageRenderTarget;
         colorDescriptor.storageMode = MTLStorageModeShared;
 
-        auto colorTexture = [device newTextureWithDescriptor:colorDescriptor
-                                                   iosurface:surface
-                                                       plane:0];
-        if (colorTexture == nil)
+        auto colorTexture = OwnedTexture {[device newTextureWithDescriptor:colorDescriptor
+                                                                 iosurface:surface
+                                                                     plane:0]};
+        if (! colorTexture)
             return false;
 
         auto makeTarget = [&](MTLPixelFormat format, bool multisample)
         {
-            auto descriptor = [MTLTextureDescriptor
-                texture2DDescriptorWithPixelFormat:format
-                                             width:pixelWidth
-                                            height:pixelHeight
-                                         mipmapped:NO];
-            descriptor.usage = MTLTextureUsageRenderTarget;
-            descriptor.storageMode = MTLStorageModePrivate;
-
-            if (multisample)
-            {
-                descriptor.textureType = MTLTextureType2DMultisample;
-                descriptor.sampleCount = samples;
-            }
-
-            return [device newTextureWithDescriptor:descriptor];
+            return makeRenderTarget(device,
+                                    format,
+                                    pixelWidth,
+                                    pixelHeight,
+                                    multisample ? samples : 1);
         };
 
-        auto msaaTexture =
-            samples > 1 ? makeTarget(MTLPixelFormatBGRA8Unorm, true) : nil;
+        auto msaaTexture = samples > 1 ? makeTarget(MTLPixelFormatBGRA8Unorm, true)
+                                       : OwnedTexture {};
         auto depthTexture = impl->depthEnabled
                               ? makeTarget(impl->depthAttachmentFormat(),
                                            samples > 1)
-                              : nil;
+                              : OwnedTexture {};
 
-        auto target = OffscreenTarget {(__bridge void*) colorTexture,
-                                       (__bridge void*) msaaTexture,
-                                       (__bridge void*) depthTexture};
+        auto target = OffscreenTarget {(__bridge void*) colorTexture.get(),
+                                       (__bridge void*) msaaTexture.get(),
+                                       (__bridge void*) depthTexture.get()};
 
         // Measured against the view rather than taken from the caller: the
         // recorder sizes its buffers from a probe and rounds them to even, so

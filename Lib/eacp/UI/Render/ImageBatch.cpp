@@ -1,13 +1,17 @@
 #include "ImageBatch.h"
 
-#include "ClipShader.h"
-
 #include <algorithm>
 
 namespace eacp::UI
 {
 namespace
 {
+// A unit-quad corner, each component 0 or 1, mapped onto every image's box.
+struct ImageVertex
+{
+    float corner[2];
+};
+
 constexpr ImageVertex imageUnitQuad[] = {
     {{0.f, 0.f}},
     {{1.f, 0.f}},
@@ -16,6 +20,34 @@ constexpr ImageVertex imageUnitQuad[] = {
     {{1.f, 1.f}},
     {{0.f, 1.f}},
 };
+
+// How far past its own edges an uncut quad's square reaches: a device pixel,
+// and never less than a point. A fragment shades at its pixel's centre, which
+// under multisampling sits up to half a device pixel outside the quad, and the
+// edge ramp reaches half a device pixel further in -- so a square any closer
+// would take alpha off the edge pixels of a quad drawn below one-to-one.
+float uncutMargin(float pixelScale)
+{
+    return 1.f / std::min(pixelScale, 1.f);
+}
+
+// What a quad is cut to: the rounded rect it was given, or -- given none -- a
+// square one far enough past its own edges that the field reads one everywhere
+// it draws, so an uncut quad needs no second pipeline.
+RoundedRect cutFor(const Rect& destination,
+                   const RoundedRect& corners,
+                   float pixelScale)
+{
+    if (corners.isRounded())
+        return corners;
+
+    auto margin = uncutMargin(pixelScale);
+
+    return {{destination.x - margin,
+             destination.y - margin,
+             destination.w + margin * 2.f,
+             destination.h + margin * 2.f}};
+}
 } // namespace
 
 struct ImageBatch::Program final : GPU::ShaderProgram
@@ -43,6 +75,10 @@ struct ImageBatch::Program final : GPU::ShaderProgram
         auto uv0 = instanceInput(&ImageInstance::uv0, 1);
         auto uv1 = instanceInput(&ImageInstance::uv1, 1);
         auto tint = instanceInput(&ImageInstance::tint, 1);
+        auto mixColour = instanceInput(&ImageInstance::mix, 1);
+        auto cutCentre = instanceInput(&ImageInstance::cutCentre, 1);
+        auto cutHalfSize = instanceInput(&ImageInstance::cutHalfSize, 1);
+        auto cutRadii = instanceInput(&ImageInstance::cutRadii, 1);
 
         auto position = origin + corner.x() * edgeX + corner.y() * edgeY;
         auto clipX = position.x() / screenSize.x() * 2.f - 1.f;
@@ -52,26 +88,57 @@ struct ImageBatch::Program final : GPU::ShaderProgram
         auto fragUV = varying(uv0 + corner * (uv1 - uv0));
         auto fragPosition = varying(position);
         auto fragTint = varying(tint);
+        auto fragMix = varying(mixColour);
+        auto fragCutCentre = varying(cutCentre);
+        auto fragCutHalfSize = varying(cutHalfSize);
+        auto fragCutRadii = varying(cutRadii);
 
-        auto colour = sample(image, fragUV) * fragTint;
+        // Straight alpha in and out, so the colour can be pulled towards the
+        // mix without touching the alpha: a transparent texel stays
+        // transparent however strong the mix, which is the difference from
+        // drawing a translucent fill over the picture.
+        auto tinted = sample(image, fragUV) * fragTint;
+        auto colour = mix(tinted.xyz(), fragMix.xyz(), fragMix.w());
+
+        // The rounded box's field, as the shape batch reads it, with the radius
+        // of whichever quarter the fragment is in: right of centre takes a
+        // right-hand corner, below it a bottom one.
+        auto local = fragPosition - fragCutCentre;
+        auto right = step(0.f, local.x());
+        auto below = step(0.f, local.y());
+        auto top = mix(fragCutRadii.x(), fragCutRadii.y(), right);
+        auto bottom = mix(fragCutRadii.w(), fragCutRadii.z(), right);
+        auto radius = mix(top, bottom, below);
+
+        auto q = abs(local) - (fragCutHalfSize - float2(radius, radius));
+        auto distance =
+            length(max(0.f, q)) + min(0.f, max(q.x(), q.y())) - radius;
+
+        // Half a device pixel each side of the edge, as fillRoundedRect's.
+        auto cut = clamp(0.5f - distance * pixelScale, 0.f, 1.f);
 
         // The clip's coverage, out of the atlas the shapes read theirs from:
         // an image under a shaped clip is cut by the shape, one fetch rather
         // than a pass of its own. Unclipped, it reads the opaque texel and
-        // multiplies by one -- see ClipShader.
-        auto coverage = clipCoverage(fragPosition, clipRegion, clipMask, clipAtlas);
+        // multiplies by one -- see GPUWidgets::ClipUniforms.
+        auto coverage = clip.coverage(fragPosition, clipAtlas);
 
         setFragment(
-            float4(colour.x(), colour.y(), colour.z(), colour.w() * coverage));
+            float4(colour.x(), colour.y(), colour.z(), tinted.w() * coverage * cut));
+    }
+
+    void reflectMembers(GPU::ShaderVisitor& visitor) override
+    {
+        EACP_GPU_FIELDS(visitor, screenSize, pixelScale)
+        clip.reflect(visitor);
+        EACP_GPU_FIELDS(visitor, image, clipAtlas)
     }
 
     GPU::Uniform<GPU::Float2> screenSize;
-    GPU::Uniform<GPU::Float4> clipRegion;
-    GPU::Uniform<GPU::Float4> clipMask;
+    GPU::Uniform<GPU::Float> pixelScale;
+    GPUWidgets::ClipUniforms clip;
     GPU::Uniform<GPU::Texture2D> image;
     GPU::Uniform<GPU::Texture2D> clipAtlas;
-
-    EACP_SHADER(screenSize, clipRegion, clipMask, image, clipAtlas)
 };
 
 ImageBatch::ImageBatch(const CoverageAtlas& atlasToUse,
@@ -143,6 +210,11 @@ void ImageBatch::setLogicalSize(Point size)
     logicalSize = {std::max(1.f, size.x), std::max(1.f, size.y)};
 }
 
+void ImageBatch::setPixelScale(float scale)
+{
+    pixelScale = scale > 0.f ? scale : 1.f;
+}
+
 void ImageBatch::setScissorRect(const Rect& rectInPixels)
 {
     flush();
@@ -184,12 +256,9 @@ void ImageBatch::flush()
     }
 
     program->screenSize = Array {logicalSize.x, logicalSize.y};
+    program->pixelScale = pixelScale;
 
-    packClipMask(clip,
-                 atlas.getOpaqueUV(),
-                 program->clipRegion.value,
-                 program->clipMask.value);
-
+    program->clip.set(clip, atlas.getOpaqueUV());
     program->image = *batchTexture;
     program->clipAtlas = atlas.getTexture();
     program->setInstances(1, instances.data(), instances.size());
@@ -204,7 +273,9 @@ void ImageBatch::flush()
 void ImageBatch::draw(const GPU::Texture& texture,
                       const Rect& destination,
                       const Rect& uv,
-                      const Color& tint)
+                      const Color& tint,
+                      const RoundedRect& corners,
+                      const Color& mix)
 {
     if (destination.w <= 0.f || destination.h <= 0.f || tint.a <= 0.f
         || !texture.isValid())
@@ -236,10 +307,38 @@ void ImageBatch::draw(const GPU::Texture& texture,
     instance.tint[1] = tint.g;
     instance.tint[2] = tint.b;
     instance.tint[3] = tint.a;
+
+    instance.mix[0] = mix.r;
+    instance.mix[1] = mix.g;
+    instance.mix[2] = mix.b;
+    instance.mix[3] = std::clamp(mix.a, 0.f, 1.f);
+
+    auto cut = cutFor(destination, corners, pixelScale);
+    auto radii = fittedRadii(cut);
+
+    instance.cutCentre[0] = cut.rect.x + cut.rect.w * 0.5f;
+    instance.cutCentre[1] = cut.rect.y + cut.rect.h * 0.5f;
+    instance.cutHalfSize[0] = cut.rect.w * 0.5f;
+    instance.cutHalfSize[1] = cut.rect.h * 0.5f;
+
+    instance.cutRadii[0] = radii.topLeft;
+    instance.cutRadii[1] = radii.topRight;
+    instance.cutRadii[2] = radii.bottomRight;
+    instance.cutRadii[3] = radii.bottomLeft;
 }
 
 void ImageBatch::forEachShaderGraph(const GPU::ShaderGraphVisitor& visit)
 {
     visit(Program {}.graph());
+}
+
+bool ImageBatch::isEmpty() const
+{
+    return instances.empty();
+}
+
+int ImageBatch::getDrawCount() const
+{
+    return draws;
 }
 } // namespace eacp::UI

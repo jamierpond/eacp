@@ -1,7 +1,7 @@
 #pragma once
 
-#include <mutex>
-#include <condition_variable>
+#include "Mutex.h"
+#include "../Utils/Time.h"
 
 namespace eacp::Threads
 {
@@ -12,9 +12,12 @@ public:
 
     void acquire();
 
+    // False when the timeout passed before a release.
+    bool tryAcquireFor(Time::MS timeout);
+
 private:
-    std::mutex mtx;
-    std::condition_variable cv;
+    Mutex mtx;
+    ConditionVariable cv;
     bool count = false;
 };
 
@@ -23,6 +26,9 @@ class TaskSemaphore
 public:
     void signal();
     void wait();
+
+    // False when the timeout passed before a signal.
+    bool waitFor(Time::MS timeout);
 
 private:
     BinarySemaphore semaphore;

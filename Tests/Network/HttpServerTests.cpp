@@ -1,9 +1,8 @@
 #include "Common.h"
+#include <eacp/Core/Threads/Mutex.h>
 #include <filesystem>
 #include <fstream>
-#include <thread>
 #include <algorithm>
-#include <mutex>
 
 using namespace nano;
 using eacp::Vector;
@@ -17,12 +16,7 @@ using eacp::Threads::stopEventLoop;
 
 namespace
 {
-std::string baseUrl(int port)
-{
-    return "http://127.0.0.1:" + std::to_string(port);
-}
-
-struct Exchange
+struct ServerExchange
 {
     Request received;
     bool handlerCalled = false;
@@ -30,15 +24,17 @@ struct Exchange
     bool completed = false;
 };
 
-void performExchange(Server& server, const Request& clientRequest, Exchange& out)
+void performServerExchange(Server& server,
+                           const Request& clientRequest,
+                           ServerExchange& out)
 {
-    auto worker = std::thread();
+    auto worker = eacp::Threads::Thread();
 
     auto stopped = eacp::Threads::runEventLoopFor(
         eacp::Time::MS {5000},
         [&]
         {
-            worker = std::thread(
+            worker.start(
                 [&]
                 {
                     out.clientResponse = clientRequest.perform();
@@ -66,7 +62,7 @@ void performParallelExchange(Server& server,
     out.responses.assign(n, Response());
 
     auto remaining = std::make_shared<std::atomic<int>>(n);
-    auto workers = Vector<std::thread>();
+    auto workers = Vector<eacp::Threads::Thread>();
     workers.reserve(n);
 
     auto stopped = eacp::Threads::runEventLoopFor(
@@ -86,8 +82,7 @@ void performParallelExchange(Server& server,
         });
 
     for (auto& w: workers)
-        if (w.joinable())
-            w.join();
+        w.join();
 
     out.completed = stopped;
     server.stop();
@@ -124,7 +119,7 @@ auto tHandlerReceivesGet = test("HttpServer/handlerReceivesGetRequest") = []
 {
     auto server = Server();
     auto port = 0;
-    auto ex = Exchange();
+    auto ex = ServerExchange();
 
     auto ok = server.listen(0,
                             [&](const Request& req)
@@ -139,7 +134,7 @@ auto tHandlerReceivesGet = test("HttpServer/handlerReceivesGetRequest") = []
     check(ok);
     port = server.boundPort();
 
-    performExchange(server, Request(baseUrl(port) + "/ping"), ex);
+    performServerExchange(server, Request(baseUrl(port) + "/ping"), ex);
 
     check(ex.completed);
     check(ex.handlerCalled);
@@ -153,7 +148,7 @@ auto tHandlerReceivesPostBody = test("HttpServer/handlerReceivesPostBody") = []
 {
     auto server = Server();
     auto port = 0;
-    auto ex = Exchange();
+    auto ex = ServerExchange();
 
     auto ok = server.listen(0,
                             [&](const Request& req)
@@ -172,7 +167,7 @@ auto tHandlerReceivesPostBody = test("HttpServer/handlerReceivesPostBody") = []
         Request::post(baseUrl(port) + "/items", "{\"name\":\"widget\"}");
     clientReq.headers["Content-Type"] = "application/json";
 
-    performExchange(server, clientReq, ex);
+    performServerExchange(server, clientReq, ex);
 
     check(ex.completed);
     check(ex.received.type == "POST");
@@ -186,7 +181,7 @@ auto tHandlerReceivesHeaders = test("HttpServer/handlerReceivesCustomHeaders") =
 {
     auto server = Server();
     auto port = 0;
-    auto ex = Exchange();
+    auto ex = ServerExchange();
 
     auto ok = server.listen(0,
                             [&](const Request& req)
@@ -203,7 +198,7 @@ auto tHandlerReceivesHeaders = test("HttpServer/handlerReceivesCustomHeaders") =
     auto clientReq = Request(baseUrl(port) + "/h");
     clientReq.headers["X-Custom-Header"] = "abc123";
 
-    performExchange(server, clientReq, ex);
+    performServerExchange(server, clientReq, ex);
 
     check(ex.completed);
     check(ex.received.headers["X-Custom-Header"] == "abc123");
@@ -214,7 +209,7 @@ auto tResponseHeadersForwarded =
 {
     auto server = Server();
     auto port = 0;
-    auto ex = Exchange();
+    auto ex = ServerExchange();
 
     auto ok = server.listen(0,
                             [&](const Request&)
@@ -229,7 +224,7 @@ auto tResponseHeadersForwarded =
     check(ok);
     port = server.boundPort();
 
-    performExchange(server, Request(baseUrl(port) + "/json"), ex);
+    performServerExchange(server, Request(baseUrl(port) + "/json"), ex);
 
     check(ex.completed);
     check(ex.clientResponse.statusCode == 200);
@@ -243,7 +238,7 @@ auto tMultipleResponseHeadersRoundTrip =
 {
     auto server = Server();
     auto port = 0;
-    auto ex = Exchange();
+    auto ex = ServerExchange();
 
     auto ok = server.listen(0,
                             [&](const Request&)
@@ -258,7 +253,7 @@ auto tMultipleResponseHeadersRoundTrip =
     check(ok);
     port = server.boundPort();
 
-    performExchange(server, Request(baseUrl(port) + "/multi"), ex);
+    performServerExchange(server, Request(baseUrl(port) + "/multi"), ex);
 
     check(ex.completed);
     check(ex.clientResponse.statusCode == 200);
@@ -271,7 +266,7 @@ auto tDefaultStatusIs200 = test("HttpServer/responseWithoutStatusDefaultsTo200")
 {
     auto server = Server();
     auto port = 0;
-    auto ex = Exchange();
+    auto ex = ServerExchange();
 
     auto ok = server.listen(0,
                             [&](const Request&)
@@ -283,7 +278,7 @@ auto tDefaultStatusIs200 = test("HttpServer/responseWithoutStatusDefaultsTo200")
     check(ok);
     port = server.boundPort();
 
-    performExchange(server, Request(baseUrl(port) + "/"), ex);
+    performServerExchange(server, Request(baseUrl(port) + "/"), ex);
 
     check(ex.completed);
     check(ex.clientResponse.statusCode == 200);
@@ -294,7 +289,7 @@ auto tNotFoundStatus = test("HttpServer/handlerCanReturnNotFound") = []
 {
     auto server = Server();
     auto port = 0;
-    auto ex = Exchange();
+    auto ex = ServerExchange();
 
     auto ok = server.listen(0,
                             [&](const Request&)
@@ -307,7 +302,7 @@ auto tNotFoundStatus = test("HttpServer/handlerCanReturnNotFound") = []
     check(ok);
     port = server.boundPort();
 
-    performExchange(server, Request(baseUrl(port) + "/x"), ex);
+    performServerExchange(server, Request(baseUrl(port) + "/x"), ex);
 
     check(ex.completed);
     check(ex.clientResponse.statusCode == 404);
@@ -319,7 +314,7 @@ auto tHandlerReceivesQueryParams =
 {
     auto server = Server();
     auto port = 0;
-    auto ex = Exchange();
+    auto ex = ServerExchange();
 
     auto ok = server.listen(0,
                             [&](const Request& req)
@@ -331,7 +326,7 @@ auto tHandlerReceivesQueryParams =
     check(ok);
     port = server.boundPort();
 
-    performExchange(
+    performServerExchange(
         server, Request(baseUrl(port) + "/search?q=hello%20world&limit=10"), ex);
 
     check(ex.completed);
@@ -346,7 +341,7 @@ auto tHandlerReceivesEmptyParamsForNoQuery =
 {
     auto server = Server();
     auto port = 0;
-    auto ex = Exchange();
+    auto ex = ServerExchange();
 
     auto ok = server.listen(0,
                             [&](const Request& req)
@@ -358,7 +353,7 @@ auto tHandlerReceivesEmptyParamsForNoQuery =
     check(ok);
     port = server.boundPort();
 
-    performExchange(server, Request(baseUrl(port) + "/plain"), ex);
+    performServerExchange(server, Request(baseUrl(port) + "/plain"), ex);
 
     check(ex.completed);
     check(ex.handlerCalled);
@@ -370,7 +365,7 @@ auto tHandlerReceivesRemoteAddr =
 {
     auto server = Server();
     auto port = 0;
-    auto ex = Exchange();
+    auto ex = ServerExchange();
 
     auto ok = server.listen(0,
                             [&](const Request& req)
@@ -382,7 +377,7 @@ auto tHandlerReceivesRemoteAddr =
     check(ok);
     port = server.boundPort();
 
-    performExchange(server, Request(baseUrl(port) + "/who"), ex);
+    performServerExchange(server, Request(baseUrl(port) + "/who"), ex);
 
     check(ex.completed);
     check(ex.handlerCalled);
@@ -411,7 +406,7 @@ auto tEventLoopModeSerializesHandlers =
                                        && !maxInFlight.compare_exchange_weak(m, cur))
                                 {
                                 }
-                                eacp::Time::sleepMS(40);
+                                eacp::Time::sleepMS(20);
                                 inFlight.fetch_sub(1);
 
                                 auto res = Response();
@@ -499,38 +494,57 @@ auto tThreadPoolModeAssignsDistinctRemotePorts =
     auto server = Server(opts);
     auto port = 0;
 
-    auto remotePortsMutex = std::mutex();
-    auto remotePorts = Vector<int>();
+    constexpr auto clients = 4;
 
-    auto ok = server.listen(0,
-                            [&](const Request& req)
-                            {
-                                {
-                                    auto lock = std::lock_guard(remotePortsMutex);
-                                    remotePorts.push_back(req.remotePort);
-                                }
-                                auto res = Response();
-                                res.statusCode = 200;
-                                res.content = "ok";
-                                return res;
-                            });
+    auto remotePortsMutex = eacp::Threads::Mutex();
+    auto remotePorts = Vector<int>();
+    auto arrived = std::atomic<int> {0};
+    auto allOpenAtOnce = std::atomic<bool> {false};
+
+    // The server closes each connection once it has answered, and a closed
+    // client's port is free for the next connect, so ports are only distinct
+    // among connections open together: every handler holds its connection
+    // until all of them have arrived.
+    auto holdUntilAllArrive = [&](const Request& req)
+    {
+        {
+            auto lock = eacp::Threads::ScopedLock(remotePortsMutex);
+            remotePorts.push_back(req.remotePort);
+        }
+
+        arrived.fetch_add(1);
+        auto deadline = eacp::Time::Deadline {eacp::Time::MS {10000}};
+        while (arrived.load() < clients && !deadline.expired())
+            eacp::Time::sleepMS(1);
+
+        if (arrived.load() >= clients)
+            allOpenAtOnce.store(true);
+
+        auto res = Response();
+        res.statusCode = 200;
+        res.content = "ok";
+        return res;
+    };
+
+    auto ok = server.listen(0, holdUntilAllArrive);
     check(ok);
     port = server.boundPort();
 
     auto requests = Vector<Request>();
-    for (auto i = 0; i < 6; ++i)
+    for (auto i = 0; i < clients; ++i)
         requests.emplace_back(baseUrl(port) + "/multi");
 
     auto out = ParallelExchange();
     performParallelExchange(server, requests, out);
 
     check(out.completed);
-    check(out.responses.size() == 6);
+    check(allOpenAtOnce.load());
+    check(out.responses.size() == clients);
     for (auto& r: out.responses)
         check(r.statusCode == 200);
 
-    auto lock = std::lock_guard(remotePortsMutex);
-    check(remotePorts.size() == 6);
+    auto lock = eacp::Threads::ScopedLock(remotePortsMutex);
+    check(remotePorts.size() == clients);
     for (auto p: remotePorts)
         check(p > 0 && p != port);
     auto sorted = remotePorts;
@@ -553,7 +567,7 @@ bool stopCompletesWithin(Server& server,
                          eacp::Time::MS timeout)
 {
     auto stopFinished = std::atomic<bool> {false};
-    auto stopper = std::thread(
+    auto stopper = eacp::Threads::Thread(
         [&]
         {
             server.stop();
@@ -578,7 +592,7 @@ auto tStopNotBlockedByIdleConnection =
     check(server.listen(0, [](const Request&) { return Response(); }));
 
     auto idle = connectRaw(server.boundPort());
-    eacp::Threads::runEventLoopFor(eacp::Time::MS {200}, [] {});
+    eacp::Threads::runEventLoopFor(eacp::Time::MS {50}, [] {});
 
     check(stopCompletesWithin(server, idle, eacp::Time::MS {3000}));
 };
@@ -591,7 +605,7 @@ auto tStopNotBlockedByPartialRequest =
 
     auto client = connectRaw(server.boundPort());
     client.send("GET /pending HTTP/1.1\r\nHost: 127.0.0.1\r\n");
-    eacp::Threads::runEventLoopFor(eacp::Time::MS {200}, [] {});
+    eacp::Threads::runEventLoopFor(eacp::Time::MS {50}, [] {});
 
     check(stopCompletesWithin(server, client, eacp::Time::MS {3000}));
 };
@@ -611,23 +625,23 @@ auto tSlowClientNotDroppedByRecvTimeout =
     auto port = server.boundPort();
 
     auto response = std::string();
-    auto worker = std::thread();
+    auto worker = eacp::Threads::Thread();
 
     auto stopped = eacp::Threads::runEventLoopFor(
         eacp::Time::MS {5000},
         [&]
         {
-            worker = std::thread(
+            worker.start(
                 [&]
                 {
                     try
                     {
                         auto client = connectRaw(port);
                         client.send("GET /slow HTTP/1.1\r\nHost: 127.0.0.1\r\n");
-                        // Comfortably past the 250ms SO_RCVTIMEO the server
+                        // Comfortably past the 100ms SO_RCVTIMEO the server
                         // arms on an idle connection, which is what must not
                         // drop the client.
-                        eacp::Time::sleepMS(400);
+                        eacp::Time::sleepMS(150);
                         client.send("Connection: close\r\n\r\n");
 
                         while (true)
@@ -716,7 +730,7 @@ auto tRouterDispatchesGet = test("HttpServer/routerDispatchesGetRoute") = []
 {
     auto server = Server();
     auto port = 0;
-    auto ex = Exchange();
+    auto ex = ServerExchange();
 
     server.get("/ping",
                [&](const Request& req)
@@ -731,7 +745,7 @@ auto tRouterDispatchesGet = test("HttpServer/routerDispatchesGetRoute") = []
 
     check(server.listen(0));
     port = server.boundPort();
-    performExchange(server, Request(baseUrl(port) + "/ping"), ex);
+    performServerExchange(server, Request(baseUrl(port) + "/ping"), ex);
 
     check(ex.completed);
     check(ex.handlerCalled);
@@ -744,7 +758,7 @@ auto tRouterDispatchesPost = test("HttpServer/routerDispatchesPostRoute") = []
 {
     auto server = Server();
     auto port = 0;
-    auto ex = Exchange();
+    auto ex = ServerExchange();
 
     server.post("/items",
                 [&](const Request& req)
@@ -759,7 +773,8 @@ auto tRouterDispatchesPost = test("HttpServer/routerDispatchesPostRoute") = []
 
     check(server.listen(0));
     port = server.boundPort();
-    performExchange(server, Request::post(baseUrl(port) + "/items", "body"), ex);
+    performServerExchange(
+        server, Request::post(baseUrl(port) + "/items", "body"), ex);
 
     check(ex.completed);
     check(ex.received.type == "POST");
@@ -822,7 +837,7 @@ auto tRouterUnknownReturns404 = test("HttpServer/routerReturns404WhenNoMatch") =
 {
     auto server = Server();
     auto port = 0;
-    auto ex = Exchange();
+    auto ex = ServerExchange();
 
     server.get("/exists",
                [](const Request&)
@@ -834,7 +849,7 @@ auto tRouterUnknownReturns404 = test("HttpServer/routerReturns404WhenNoMatch") =
 
     check(server.listen(0));
     port = server.boundPort();
-    performExchange(server, Request(baseUrl(port) + "/missing"), ex);
+    performServerExchange(server, Request(baseUrl(port) + "/missing"), ex);
 
     check(ex.completed);
     check(ex.clientResponse.statusCode == 404);
@@ -846,7 +861,7 @@ auto tRouterStripsQueryString =
 {
     auto server = Server();
     auto port = 0;
-    auto ex = Exchange();
+    auto ex = ServerExchange();
 
     server.get("/search",
                [&](const Request& req)
@@ -861,7 +876,8 @@ auto tRouterStripsQueryString =
 
     check(server.listen(0));
     port = server.boundPort();
-    performExchange(server, Request(baseUrl(port) + "/search?q=cat&limit=5"), ex);
+    performServerExchange(
+        server, Request(baseUrl(port) + "/search?q=cat&limit=5"), ex);
 
     check(ex.completed);
     check(ex.handlerCalled);
@@ -874,14 +890,14 @@ auto tRouterCatchesError = test("HttpServer/routerConvertsErrorToItsResponse") =
 {
     auto server = Server();
     auto port = 0;
-    auto ex = Exchange();
+    auto ex = ServerExchange();
 
     server.get("/fail",
                [](const Request&) -> Response { throwError("not allowed", 403); });
 
     check(server.listen(0));
     port = server.boundPort();
-    performExchange(server, Request(baseUrl(port) + "/fail"), ex);
+    performServerExchange(server, Request(baseUrl(port) + "/fail"), ex);
 
     check(ex.completed);
     check(ex.clientResponse.statusCode == 403);
@@ -893,7 +909,7 @@ auto tRouterCatchesErrorWithCustomResponse =
 {
     auto server = Server();
     auto port = 0;
-    auto ex = Exchange();
+    auto ex = ServerExchange();
 
     server.get("/fail",
                [](const Request&) -> Response
@@ -907,7 +923,7 @@ auto tRouterCatchesErrorWithCustomResponse =
 
     check(server.listen(0));
     port = server.boundPort();
-    performExchange(server, Request(baseUrl(port) + "/fail"), ex);
+    performServerExchange(server, Request(baseUrl(port) + "/fail"), ex);
 
     check(ex.completed);
     check(ex.clientResponse.statusCode == 451);
@@ -919,7 +935,7 @@ auto tRouterCatchesUnknownExceptionAs500 =
 {
     auto server = Server();
     auto port = 0;
-    auto ex = Exchange();
+    auto ex = ServerExchange();
 
     server.get("/boom",
                [](const Request&) -> Response
@@ -927,7 +943,7 @@ auto tRouterCatchesUnknownExceptionAs500 =
 
     check(server.listen(0));
     port = server.boundPort();
-    performExchange(server, Request(baseUrl(port) + "/boom"), ex);
+    performServerExchange(server, Request(baseUrl(port) + "/boom"), ex);
 
     check(ex.completed);
     check(ex.clientResponse.statusCode == 500);
@@ -949,7 +965,7 @@ auto tAddRouteRegistersCustomMethod =
 {
     auto server = Server();
     auto port = 0;
-    auto ex = Exchange();
+    auto ex = ServerExchange();
 
     server.addRoute("PATCH",
                     "/r",
@@ -968,7 +984,7 @@ auto tAddRouteRegistersCustomMethod =
 
     auto clientReq = Request(baseUrl(port) + "/r");
     clientReq.type = "PATCH";
-    performExchange(server, clientReq, ex);
+    performServerExchange(server, clientReq, ex);
 
     check(ex.completed);
     check(ex.handlerCalled);
@@ -983,7 +999,7 @@ auto tHandlerReceivesInMemoryFilePart =
     test("HttpServer/multipartCarriesInMemoryFileBytes") = []
 {
     auto server = Server();
-    auto ex = Exchange();
+    auto ex = ServerExchange();
 
     check(server.listen(0,
                         [&](const Request& req)
@@ -999,7 +1015,7 @@ auto tHandlerReceivesInMemoryFilePart =
     req.addFormField("payload_json", "{\"content\":\"hi\"}");
     req.addFileBytes("files[0]", "chart.png", "\x89PNG rendered bytes", "image/png");
 
-    performExchange(server, req, ex);
+    performServerExchange(server, req, ex);
 
     check(ex.completed);
     check(ex.handlerCalled);
@@ -1030,7 +1046,7 @@ auto tHandlerReceivesFilePartFromDisk =
     }
 
     auto server = Server();
-    auto ex = Exchange();
+    auto ex = ServerExchange();
 
     check(server.listen(0,
                         [&](const Request& req)
@@ -1044,7 +1060,7 @@ auto tHandlerReceivesFilePartFromDisk =
     req.addFileField("files[0]", path, "text/plain");
     req.addFileBytes("files[1]", "memo.txt", "bytes from memory", "text/plain");
 
-    performExchange(server, req, ex);
+    performServerExchange(server, req, ex);
     std::filesystem::remove(path);
 
     check(ex.completed);

@@ -1,22 +1,21 @@
 #include "Server.h"
 
+#include "../HTTP/HttpProtocol.h"
 #include "../TCP/Listener.h"
 #include "Protocol.h"
 
 #include <eacp/Core/Threads/EventLoop.h>
-#include <eacp/Core/Threads/ThreadUtils.h>
+#include <eacp/Core/Threads/Mutex.h>
+#include <eacp/Core/Threads/Thread.h>
 
 #include <atomic>
-#include <mutex>
-#include <thread>
 
 namespace eacp::WebSocket
 {
 namespace
 {
-// Every blocking call the server makes wakes this often, so a thread told to
-// stop notices within one slice instead of at the end of a timeout nobody is
-// waiting out. It is what bounds stop() and the destructor.
+// stop() interrupts the listener and every client's socket, so no thread waits
+// this out to leave; it is a backstop that bounds a wake-up a platform loses.
 constexpr auto webSocketServerSlice = Time::MS {200};
 
 // How long a peer that has connected and then not finished its upgrade
@@ -36,6 +35,18 @@ constexpr auto webSocketServerFrameHeader = 14;
 TCP::Timeouts webSocketServerTimeouts()
 {
     return {webSocketServerSlice, webSocketServerSlice};
+}
+
+// A read waiting on the peer's answer to a close wakes at the close deadline,
+// not at the end of a slice past it.
+Time::MS webSocketServerReadSlice(const Time::Deadline& answering)
+{
+    auto remaining = answering.remaining();
+
+    if (remaining.count < 1)
+        return Time::MS {1};
+
+    return remaining < webSocketServerSlice ? remaining : webSocketServerSlice;
 }
 
 std::string webSocketServerBadRequest()
@@ -116,7 +127,8 @@ struct WebSocketServerRequest
 
     bool asksForWebSocket() const
     {
-        return method == "GET" && Strings::toLower(header("upgrade")) == "websocket"
+        return method == "GET"
+               && Strings::equalsCaseInsensitive(header("upgrade"), "websocket")
                && Strings::toLower(header("connection")).find("upgrade")
                       != std::string::npos
                && header("sec-websocket-version") == "13"
@@ -145,15 +157,8 @@ void webSocketServerReadRequestLine(std::string_view line,
 void webSocketServerReadHeaderLine(std::string_view line,
                                    WebSocketServerRequest& request)
 {
-    auto colon = line.find(':');
-
-    if (colon == std::string_view::npos)
-        return;
-
-    auto name = Strings::toLower(Strings::trim(line.substr(0, colon)));
-
-    if (!name.empty())
-        request.headers[name] = Strings::trim(line.substr(colon + 1));
+    if (auto header = HTTP::parseHeaderLine(line))
+        request.headers[Strings::toLower(header->name)] = std::move(header->value);
 }
 
 // Where every report a client thread makes crosses to the message thread, and
@@ -173,14 +178,14 @@ public:
 
     void connected(ClientId id, Handshake handshake)
     {
-        deliver([id, handshake = std::move(handshake)](auto& self)
-                { self.callbacks.onConnect(id, handshake); });
+        deliver([id, clientHandshake = std::move(handshake)](auto& self)
+                { self.callbacks.onConnect(id, clientHandshake); });
     }
 
     void received(ClientId id, Message message)
     {
-        deliver([id, message = std::move(message)](auto& self)
-                { self.callbacks.onMessage(id, message); });
+        deliver([id, incoming = std::move(message)](auto& self)
+                { self.callbacks.onMessage(id, incoming); });
     }
 
     // The slot is let go before the callback, so a clientCount() asked for
@@ -208,10 +213,10 @@ public:
     void listenerFailed(std::string error)
     {
         deliver(
-            [error = std::move(error)](auto& self)
+            [failure = std::move(error)](auto& self)
             {
                 self.dropListener();
-                self.callbacks.onError(error);
+                self.callbacks.onError(failure);
             });
     }
 
@@ -242,10 +247,10 @@ private:
         auto at = generation.load();
 
         Threads::callAsync(
-            [self, delivery = std::move(delivery), at]
+            [self, pending = std::move(delivery), at]
             {
                 if (self->generation.load() == at)
-                    delivery(*self);
+                    pending(*self);
             });
     }
 
@@ -284,14 +289,10 @@ public:
 
     void start()
     {
-        worker = std::thread([this] { run(); });
+        worker.start([this] { run(); });
     }
 
-    void join()
-    {
-        if (worker.joinable())
-            worker.join();
-    }
+    void join() { worker.join(); }
 
     bool isConnected() const { return connected.load(); }
 
@@ -313,17 +314,24 @@ public:
         if (!connected.load() || closeSent.exchange(true))
             return;
 
+        {
+            auto lock = Threads::ScopedLock(sendMutex);
+            closeSentAt.emplace(options.closeTimeout);
+        }
+
         writeFrame(webSocketServerCloseFrame(code, reason));
     }
 
     // §7.4.1's 1001, and then no waiting at all: stop() owes its caller a
-    // prompt return, not a closing handshake.
+    // prompt return, not a closing handshake, so the thread's read is woken
+    // rather than left to time out.
     void requestStop()
     {
         if (connected.load() && !closeSent.exchange(true))
             writeFrame(webSocketServerCloseFrame(1001, "going away"));
 
         stopping.store(true);
+        interruptReading();
     }
 
 private:
@@ -417,10 +425,13 @@ private:
         while (!stopping.load())
         {
             if (closeSent.load() && !answering.has_value())
-                answering.emplace(options.closeTimeout);
+                answering = answerDeadline();
 
             if (answering.has_value() && answering->expired())
                 return {1006, {}};
+
+            if (answering.has_value())
+                connection.setIoTimeout(webSocketServerReadSlice(*answering));
 
             auto chunk = std::string();
 
@@ -565,7 +576,7 @@ private:
 
     bool writeRaw(const std::string& bytes)
     {
-        auto lock = std::scoped_lock(sendMutex);
+        auto lock = Threads::ScopedLock(sendMutex);
 
         if (finished || !connection.isOpen())
             return false;
@@ -582,11 +593,27 @@ private:
         }
     }
 
+    // closeTimeout runs from the moment the close went out, not from whenever
+    // this thread's read next woke to notice it.
+    Time::Deadline answerDeadline()
+    {
+        auto lock = Threads::ScopedLock(sendMutex);
+        return closeSentAt.value_or(Time::Deadline {options.closeTimeout});
+    }
+
+    void interruptReading()
+    {
+        auto lock = Threads::ScopedLock(sendMutex);
+
+        if (!finished)
+            connection.interrupt();
+    }
+
     // The socket goes under the same lock every write takes, so nothing on the
     // message thread is ever sending into a stream the thread has let go.
     void finish()
     {
-        auto lock = std::scoped_lock(sendMutex);
+        auto lock = Threads::ScopedLock(sendMutex);
         finished = true;
         connection.close();
     }
@@ -600,14 +627,15 @@ private:
     std::string assembly;
     MessageType assemblyType = MessageType::text;
 
-    std::mutex sendMutex;
+    Threads::Mutex sendMutex;
     bool finished = false;
+    std::optional<Time::Deadline> closeSentAt;
 
     std::atomic<bool> stopping {false};
     std::atomic<bool> connected {false};
     std::atomic<bool> closeSent {false};
 
-    std::thread worker;
+    Threads::Thread worker {{.name = "WS Peer"}};
 };
 } // namespace
 
@@ -647,7 +675,7 @@ struct Server::Impl
 
         stopping.store(false);
         failed.store(false);
-        accepting = std::thread([this] { acceptLoop(); });
+        accepting.start([this] { acceptLoop(); });
         return true;
     }
 
@@ -657,8 +685,10 @@ struct Server::Impl
     {
         stopping.store(true);
 
-        if (accepting.joinable())
-            accepting.join();
+        if (listener.has_value())
+            listener->interrupt();
+
+        accepting.join();
 
         auto leaving = takeClients();
 
@@ -684,7 +714,7 @@ struct Server::Impl
 
     int clientCount() const
     {
-        auto lock = std::scoped_lock(clientsMutex);
+        auto lock = Threads::ScopedLock(clientsMutex);
         auto count = 0;
 
         for (const auto& [id, client]: clients)
@@ -745,8 +775,7 @@ private:
     // Runs on the message thread, the accept thread having already left.
     void dropListener()
     {
-        if (accepting.joinable())
-            accepting.join();
+        accepting.join();
 
         listener.reset();
     }
@@ -755,7 +784,7 @@ private:
     // from it cannot reach a map entry whose thread is not there to join yet.
     void adopt(TCP::Connection peer)
     {
-        auto lock = std::scoped_lock(clientsMutex);
+        auto lock = Threads::ScopedLock(clientsMutex);
         auto id = nextId++;
 
         auto client = std::make_shared<WebSocketServerClient>(
@@ -770,7 +799,7 @@ private:
         auto leaving = ClientPointer();
 
         {
-            auto lock = std::scoped_lock(clientsMutex);
+            auto lock = Threads::ScopedLock(clientsMutex);
             auto found = clients.find(id);
 
             if (found == clients.end())
@@ -785,20 +814,20 @@ private:
 
     ClientPointer clientFor(ClientId id) const
     {
-        auto lock = std::scoped_lock(clientsMutex);
+        auto lock = Threads::ScopedLock(clientsMutex);
         auto found = clients.find(id);
         return found != clients.end() ? found->second : ClientPointer();
     }
 
     ClientMap snapshot() const
     {
-        auto lock = std::scoped_lock(clientsMutex);
+        auto lock = Threads::ScopedLock(clientsMutex);
         return clients;
     }
 
     ClientMap takeClients()
     {
-        auto lock = std::scoped_lock(clientsMutex);
+        auto lock = Threads::ScopedLock(clientsMutex);
         auto taken = std::move(clients);
         clients.clear();
         return taken;
@@ -808,11 +837,11 @@ private:
     std::shared_ptr<WebSocketServerEndpoint> endpoint;
 
     std::optional<TCP::Listener> listener;
-    std::thread accepting;
+    Threads::Thread accepting {{.name = "WS Accept"}};
     std::atomic<bool> stopping {false};
     std::atomic<bool> failed {false};
 
-    mutable std::mutex clientsMutex;
+    mutable Threads::Mutex clientsMutex;
     ClientMap clients;
     ClientId nextId = 1;
 };

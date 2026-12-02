@@ -1,7 +1,9 @@
 #pragma once
 
+#include "../Spirv/SpirvCompiler.h"
 #include "../Texture/Texture.h"
 
+#include <eacp/Core/Threads/Mutex.h>
 #include <eacp/Core/Threads/Timer.h>
 #include <eacp/Core/Utils/Containers.h>
 
@@ -11,8 +13,8 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 
 // VulkanShared is one per process, VulkanContext one per GPU::Device. Nothing
@@ -92,13 +94,7 @@ struct CommandContext
     };
 
     // Only sound once the recording's completion value has passed.
-    void rewindUploads()
-    {
-        for (auto& chunk: uploads)
-            chunk.used = 0;
-
-        uploadCursor = 0;
-    }
+    void rewindUploads();
 
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer buffer = VK_NULL_HANDLE;
@@ -144,6 +140,65 @@ struct SubmitSync
     VkSemaphore signal = VK_NULL_HANDLE;
 };
 
+struct VulkanRenderPassKey
+{
+    bool operator==(const VulkanRenderPassKey& other) const = default;
+
+    int colorCount = 1;
+    std::array<VkFormat, maxColorAttachments> colorFormats {};
+    std::array<VkAttachmentLoadOp, maxColorAttachments> colorLoads {};
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+    VkAttachmentStoreOp colorStore = VK_ATTACHMENT_STORE_OP_STORE;
+    bool colorResolve = false;
+
+    VkFormat depthFormat = VK_FORMAT_UNDEFINED;
+    bool stencil = false;
+    VkAttachmentLoadOp depthLoad = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    VkAttachmentStoreOp depthStore = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    bool depthResolve = false;
+};
+
+// A framebuffer dies with the first of its views: a destroyed view's handle can be
+// reused.
+class VulkanRenderPassCache
+{
+public:
+    VkRenderPass get(VkDevice device, const VulkanRenderPassKey& key);
+
+    // `views` in the render pass's attachment order.
+    VkFramebuffer getFramebuffer(VkDevice device,
+                                 VkRenderPass renderPass,
+                                 const Vector<VkImageView>& views,
+                                 std::uint32_t width,
+                                 std::uint32_t height,
+                                 std::uint32_t layers = 1);
+
+    void forgetView(VkDevice device, VkImageView view);
+
+    void destroyAll(VkDevice device);
+
+private:
+    struct RenderPassEntry
+    {
+        VulkanRenderPassKey key;
+        VkRenderPass renderPass = VK_NULL_HANDLE;
+    };
+
+    struct FramebufferEntry
+    {
+        VkRenderPass renderPass = VK_NULL_HANDLE;
+        Vector<VkImageView> views;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        std::uint32_t layers = 1;
+        VkFramebuffer framebuffer = VK_NULL_HANDLE;
+    };
+
+    Threads::Mutex mutex;
+    Vector<RenderPassEntry> renderPasses;
+    Vector<FramebufferEntry> framebuffers;
+};
+
 struct PipelineLayouts
 {
     bool isValid() const { return pipelineLayout != VK_NULL_HANDLE; }
@@ -179,6 +234,19 @@ public:
 
     bool supportsTimestamps() const { return timestampsSupported; }
 
+    bool usesRenderPasses() const { return renderPassPath; }
+
+    VulkanRenderPassCache& getRenderPasses() { return renderPasses; }
+
+    VkRenderPass compatibleRenderPass(std::span<const VkFormat> colorFormats,
+                                      int samples,
+                                      VkFormat depthFormat,
+                                      bool stencil);
+
+    void destroyImageView(VkImageView view);
+
+    Spirv::Target getSpirvTarget() const { return spirvTarget; }
+
     // Whether a multisampled depth image can be resolved for sampling. The spec
     // requires sample zero in both masks, so this only fails on a driver that
     // does not offer the resolve at all.
@@ -199,16 +267,42 @@ public:
     const PipelineLayouts& getRenderLayouts() const { return renderLayouts; }
 
     // Serialises vkQueueSubmit; the queue is shared by every Device.
-    std::mutex& getQueueMutex() { return queueMutex; }
+    Threads::Mutex& getQueueMutex() { return queueMutex; }
+
+    // Enabled at device creation wherever the device offers it.
+    bool supportsSamplerAnisotropy() const;
+
+    // Several records per vkCmdDrawIndirect, and a non-zero firstInstance in a
+    // record; each enabled wherever the device offers it.
+    bool supportsMultiDrawIndirect() const;
+
+    // vkCmdDrawIndirectCount: the Vulkan 1.2 feature on the core floor, the
+    // VK_KHR_draw_indirect_count extension below it.
+    bool supportsIndirectCount() const;
+
+    // An occlusion query that counts samples exactly, VK_QUERY_CONTROL_PRECISE_BIT;
+    // enabled wherever the device offers it.
+    bool supportsPreciseOcclusionQueries() const;
+
+    // gl_Layer from a vertex shader: shaderOutputLayer on the core floor,
+    // VK_EXT_shader_viewport_index_layer below it.
+    bool supportsLayeredRendering() const;
+
+    // f16 arithmetic and f16 storage buffers: shaderFloat16 with
+    // storageBuffer16BitAccess, the Vulkan 1.2/1.1 features on the core floor
+    // and VK_KHR_shader_float16_int8 with VK_KHR_16bit_storage below it.
+    bool supportsShaderFloat16() const;
+
+    // A fragment stage run per sample (SampleRateShading): sampleRateShading,
+    // enabled wherever the device offers it.
+    bool supportsSampleRateShading() const;
 
     // Null before the device came up.
-    VkSampler getSampler(const TextureSampling& sampling) const
-    {
-        if (device == VK_NULL_HANDLE)
-            return VK_NULL_HANDLE;
+    VkSampler getSampler(const TextureSampling& sampling) const;
 
-        return samplers[samplingIndex(sampling)];
-    }
+    // Writes the pipeline cache to disk. getVulkanShared() never destroys its
+    // object, so it calls this from an exit handler instead.
+    void savePipelineCache() const;
 
 private:
     void createAll();
@@ -220,10 +314,9 @@ private:
     bool createRenderLayouts();
     void createDebugMessenger();
 
-    // Both silent: a cache that could not be read, written or created only
-    // costs the compile it would have saved.
+    // Silent, as savePipelineCache is: a cache that could not be read, written
+    // or created only costs the compile it would have saved.
     void createPipelineCache();
-    void savePipelineCache() const;
 
     VkInstance instance = VK_NULL_HANDLE;
     VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;
@@ -238,7 +331,14 @@ private:
     std::string adapterName = "no Vulkan device";
     DriverQuirks quirks;
     bool timestampsSupported = false;
+    bool coreFloor = false;
+    bool renderPassPath = false;
+    Spirv::Target spirvTarget = Spirv::Target::vulkan13Spirv16;
+    VulkanRenderPassCache renderPasses;
     bool depthResolvesBySampleZero = false;
+    bool indirectCountSupported = false;
+    bool layeredRenderingSupported = false;
+    bool shaderFloat16Supported = false;
 
     VkPipelineCache pipelineCache = VK_NULL_HANDLE;
 
@@ -248,7 +348,7 @@ private:
     PipelineLayouts computeLayouts;
     PipelineLayouts renderLayouts;
 
-    std::mutex queueMutex;
+    Threads::Mutex queueMutex;
 
     // One per samplingIndex, in that order.
     VkSampler samplers[samplingConfigurations] = {};
@@ -288,6 +388,7 @@ public:
     }
 
     void setRenderPassOpen(bool open) { renderPassOpen = open; }
+    bool isRenderPassOpen() const { return renderPassOpen; }
 
     // An image no upload wrote is in UNDEFINED, which nothing may be bound at,
     // so it needs one barrier into its resting layout. Recording it here rather
@@ -338,6 +439,15 @@ public:
     void deferRelease(Callback destroy);
 
     void deferReleaseBuffer(VkBuffer buffer, VmaAllocation allocation);
+
+    // A host-visible, coherent buffer mapped for its whole life; cached where
+    // it is read back. Released with deferReleaseBuffer.
+    bool makeHostBuffer(std::size_t bytes,
+                        VkBufferUsageFlags usage,
+                        bool readBack,
+                        VkBuffer& buffer,
+                        VmaAllocation& allocation,
+                        std::byte*& mapped);
 
     // Follows the main thread rather than the one that constructed this.
     void followMainThread() { mainThreadOwned = true; }
@@ -397,14 +507,6 @@ private:
                                                std::size_t bytes);
 
     ConstantPage* pageFor(CommandContext& commands, std::size_t bytes);
-
-    // Mapped for its whole life.
-    bool makeHostBuffer(std::size_t bytes,
-                        VkBufferUsageFlags usage,
-                        bool readBack,
-                        VkBuffer& buffer,
-                        VmaAllocation& allocation,
-                        std::byte*& mapped);
 
     VkBuffer acquirePooled(Vector<PooledBuffer>& pool,
                            Vector<int>& taken,

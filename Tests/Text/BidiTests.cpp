@@ -1,5 +1,7 @@
 #include "Common.h"
 
+#include <eacp/Text/UnicodeBidi.h>
+
 #include <sstream>
 #include <string>
 
@@ -228,20 +230,6 @@ BidiBaseDirection baseOf(int direction)
         return BidiBaseDirection::LeftToRight;
 
     return direction == 1 ? BidiBaseDirection::RightToLeft : BidiBaseDirection::Auto;
-}
-
-std::string utf8Of(std::initializer_list<char32_t> codepoints)
-{
-    auto text = std::string {};
-
-    for (const auto codepoint: codepoints)
-    {
-        char encoded[4] = {};
-
-        text.append(encoded, (std::size_t) encodeUtf8(codepoint, encoded));
-    }
-
-    return text;
 }
 } // namespace
 

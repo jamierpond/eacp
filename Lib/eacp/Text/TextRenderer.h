@@ -1,13 +1,17 @@
 #pragma once
 
-#include "GlyphAtlas.h"
+#include "GlyphRasterizer.h"
 #include "GlyphRenderer.h"
 
 #include <cstdint>
+#include <optional>
+#include <string>
 #include <string_view>
 
 namespace eacp::Text
 {
+class GlyphAtlas;
+
 // One glyph a layout placed: its pen in the caller's own points, and which
 // glyph of which face to draw there.
 //
@@ -82,14 +86,19 @@ public:
     // scale rebuilds the atlas; a changed size is free.
     void setViewport(Graphics::Point size, float scale);
 
+    // The samples per pixel of the pass flush() draws into: one, the default,
+    // for a plain view, and the view's own sampleCount() for text drawn inside
+    // a multisampled scene.
+    void setSampleCount(int count);
+
     // The face used by the calls that name none. Changing it costs nothing but
     // the glyphs of the new face: sizes coexist in one atlas, so the old one is
     // still there for whatever is still drawing in it.
     void setFont(const Font& font);
-    const Font& getFont() const { return defaultFont; }
+    constexpr const Font& getFont() const { return defaultFont; }
 
     void setPointSize(float pointSizeToUse);
-    float pointSize() const { return defaultFont.pointSize; }
+    constexpr float pointSize() const { return defaultFont.pointSize; }
 
     // Distance between baselines, in logical points.
     float lineHeight();
@@ -99,6 +108,16 @@ public:
     // rather than against a baseline.
     float ascent();
     float ascent(const Font& font);
+
+    // Distance from the baseline down to the bottom of a line's glyphs,
+    // positive, and without the line gap that lineHeight adds under it.
+    float descent();
+    float descent(const Font& font);
+
+    // All of the face's metrics at once, in logical points: ascent, descent
+    // and leading sum to lineHeight.
+    FontMetrics metrics();
+    FontMetrics metrics(const Font& font);
 
     // Queue for drawing. `baselineLeft` is the pen: x at the string's left
     // edge, y on the baseline. Returns the advance, so successive calls can be
@@ -145,6 +164,15 @@ public:
 
     void begin();
 
+    // The clip the next flush draws under, beyond the pass's scissor: see
+    // GlyphRenderer::setClip. Kept until changed, across begin(); an empty clip
+    // or clearClip() draws unclipped.
+    void setClip(const GPUWidgets::CoverageClip& clip,
+                 const GPU::Texture& coverageAtlas,
+                 const Graphics::Rect& opaqueUV);
+
+    void clearClip();
+
     // Submits everything queued since begin(). Uploads whatever the atlas
     // rasterized on the way, so it must run before the pass samples it.
     void flush(GPU::RenderPass& pass);
@@ -181,6 +209,13 @@ private:
 
     Graphics::Point viewportSize {0.0f, 0.0f};
     float deviceScale = 1.0f;
+    int sampleCount = 1;
+
+    // Held here and handed to the glyph renderer at flush, since that renderer
+    // is not built until the first begin().
+    GPUWidgets::CoverageClip clip;
+    const GPU::Texture* clipAtlas = nullptr;
+    Graphics::Rect clipOpaqueUV;
 
     OwningPointer<GlyphAtlas> atlas;
     std::optional<GlyphRenderer> glyphs;

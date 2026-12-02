@@ -1,6 +1,6 @@
 #include "MeshBatch.h"
 
-#include "ClipShader.h"
+#include "GradientRamps.h"
 #include "GradientShader.h"
 
 #include <algorithm>
@@ -9,6 +9,13 @@ namespace eacp::UI
 {
 namespace
 {
+// Which corner of its triangle a vertex is: 0, 1 or 2. The whole per-vertex
+// stream, because the geometry itself is per-instance -- see MeshTriangle.
+struct MeshCorner
+{
+    float index;
+};
+
 constexpr MeshCorner triangleCorners[] = {{0.f}, {1.f}, {2.f}};
 } // namespace
 
@@ -76,19 +83,22 @@ struct MeshBatch::Program final : GPU::ShaderProgram
         // The vertex coverage is the shape's own edge; the clip is a mask over
         // it, sampled exactly as the quad renderer samples it -- which is what
         // makes one clip cut a document drawn out of both.
-        auto clipped = fragCoverage
-                       * clipCoverage(fragPosition, clipRegion, clipMask, maskAtlas);
+        auto clipped = fragCoverage * clip.coverage(fragPosition, maskAtlas);
 
         setFragment(float4(fill.x(), fill.y(), fill.z(), fill.w() * clipped));
     }
 
+    void reflectMembers(GPU::ShaderVisitor& visitor) override
+    {
+        EACP_GPU_FIELDS(visitor, screenSize)
+        clip.reflect(visitor);
+        EACP_GPU_FIELDS(visitor, maskAtlas, gradientRamps)
+    }
+
     GPU::Uniform<GPU::Float2> screenSize;
-    GPU::Uniform<GPU::Float4> clipRegion;
-    GPU::Uniform<GPU::Float4> clipMask;
+    GPUWidgets::ClipUniforms clip;
     GPU::Uniform<GPU::Texture2D> maskAtlas;
     GPU::Uniform<GPU::Texture2D> gradientRamps;
-
-    EACP_SHADER(screenSize, clipRegion, clipMask, maskAtlas, gradientRamps)
 };
 
 MeshBatch::MeshBatch(const CoverageAtlas& atlasToUse,
@@ -179,11 +189,7 @@ void MeshBatch::flush()
 
     program->screenSize = Array {logicalSize.x, logicalSize.y};
 
-    packClipMask(clip,
-                 atlas.getOpaqueUV(),
-                 program->clipRegion.value,
-                 program->clipMask.value);
-
+    program->clip.set(clip, atlas.getOpaqueUV());
     program->maskAtlas = atlas.getTexture();
     program->gradientRamps = ramps.getTexture();
     program->setInstances(1, triangles.data(), triangles.size());
@@ -252,5 +258,10 @@ void MeshBatch::addMesh(const Vector<GPUWidgets::MeshVertex>& mesh,
 void MeshBatch::forEachShaderGraph(const GPU::ShaderGraphVisitor& visit)
 {
     visit(Program {}.graph());
+}
+
+bool MeshBatch::isEmpty() const
+{
+    return triangles.empty();
 }
 } // namespace eacp::UI

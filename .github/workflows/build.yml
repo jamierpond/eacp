@@ -6,6 +6,11 @@ on:
   pull_request:
   workflow_dispatch:
 
+# A shader compiler's warning fails the lane: in the build-time shader tool and
+# as a ShaderCompilationError at run time (Lib/eacp/GPU/README.md).
+env:
+  EACP_SHADER_WARNINGS_AS_ERRORS: '1'
+
 jobs:
   build:
     strategy:
@@ -14,12 +19,15 @@ jobs:
         include:
           - name: macOS Universal Binary
             os: macos-latest
+            cache-key: macos-universal
             cmake-flags: '-DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"'
           - name: Linux GCC
             os: ubuntu-latest
+            cache-key: linux-gcc
             cmake-flags: '-DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++'
           - name: Linux Clang
             os: ubuntu-latest
+            cache-key: linux-clang
             cmake-flags: '-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++'
           # Every Linux lane builds the Wayland/Vulkan/FreeType backend; this
           # is the one that also runs it, on Mesa's lavapipe inside a headless
@@ -27,24 +35,34 @@ jobs:
           # so their GPU and window tests self-skip.
           - name: Linux Clang Vulkan
             os: ubuntu-latest
+            cache-key: linux-clang
             vulkan: true
             cmake-flags: '-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++'
           - name: Windows MSVC
             os: windows-latest
+            cache-key: windows-msvc-x64
             msvc-arch: x64
             cmake-flags: ''
           - name: Windows Clang
             os: windows-latest
+            cache-key: windows-clang-x64
             msvc-arch: x64
-            cmake-flags: '-DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl'
+            clang-cl: x64
+            cmake-flags: ''
+          # The WebView example apps run their npm installs inside configure,
+          # and those are several times slower on the ARM runners, so the two
+          # ARM64 lanes leave the module out; the x64 lanes above cover it.
           - name: Windows MSVC ARM64
             os: windows-11-arm
+            cache-key: windows-msvc-arm64
             msvc-arch: arm64
-            cmake-flags: ''
+            cmake-flags: '-DEACP_BUILD_WEBVIEW=OFF'
           - name: Windows Clang ARM64
             os: windows-11-arm
+            cache-key: windows-clang-arm64
             msvc-arch: arm64
-            cmake-flags: '-DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl'
+            clang-cl: ARM64
+            cmake-flags: '-DEACP_BUILD_WEBVIEW=OFF'
 
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
@@ -58,7 +76,14 @@ jobs:
     # DevicePresenceTests fail rather than let the whole GPU suite self-skip
     # into a silent green, and EACP_VK_SOFTWARE picks the CPU device, which on
     # a runner is the only one there is.
+    #
+    # CCACHE_DEPEND: ccache hashes the source and the include files the
+    # compiler's own dependency output names (-MD, /showIncludes) instead of
+    # running the preprocessor a second time, so a miss costs the compile and
+    # nothing more. What it gives up - a hit after a change the preprocessor
+    # would have erased - never happens on a runner.
     env:
+      CCACHE_DEPEND: '1'
       EACP_HEADLESS: ${{ startsWith(matrix.os, 'ubuntu') && '1' || '' }}
       EACP_REQUIRE_FONTS: ${{ startsWith(matrix.os, 'ubuntu') && '1' || '' }}
       EACP_REQUIRE_GPU: ${{ matrix.vulkan && '1' || '' }}
@@ -66,6 +91,27 @@ jobs:
 
     steps:
       - uses: actions/checkout@v6
+
+      # A ccache per compiler and architecture, kept in the Actions cache (the
+      # two Linux Clang lanes compile identical objects and share one). A
+      # translation unit whose preprocessed text, compiler and flags match an
+      # earlier run is restored rather than compiled: every third-party object
+      # on every run, and most of eacp's own on a change inside one module.
+      # Only a push to develop saves, and the eviction keeps each saved cache
+      # to what this build touched, so the lanes stay inside the repository's
+      # 10 GB; every other run restores develop's rather than evicting it with
+      # an entry of its own per run. The Windows x64 image carries Strawberry
+      # Perl's ccache 4.9.1 on PATH, which the default detection would take;
+      # the binary install is ccache's own current release on every Windows
+      # lane instead.
+      - name: Set up the compiler cache
+        uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d # v1.2.24
+        with:
+          key: ${{ matrix.cache-key }}
+          max-size: 1G
+          evict-old-files: job
+          install: ${{ runner.os == 'Windows' && 'binary' || 'detect' }}
+          save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/develop' }}
 
       # Everything a Linux build links or generates code with, on every Linux
       # lane: libwayland-client, xkbcommon and libdecor are linked and
@@ -78,7 +124,14 @@ jobs:
       # (fonts-dejavu-extra carries the ExtraLight and Condensed faces the
       # weight and width matching needs), Droid Sans Fallback is the CJK
       # fallback a missing glyph lands on, and Noto Color Emoji is the one
-      # colour font in the set.
+      # colour font in the set. WebKitGTK 4.1 is the WebView's engine: only
+      # eacp-webkit-helper links it, and with it installed every Linux lane
+      # builds the WebView on its GTK backend. It recommends xdg-desktop-portal,
+      # which is removed again: the runner's session bus activates it through
+      # systemd, where with no graphical session it never answers, and GTK -
+      # libdecor's GTK plugin in every Wayland window among it - asks it for
+      # settings at startup and waits out a 25 s D-Bus timeout per call. With
+      # no portal installed the call fails at once, as on a desktop it answers.
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
@@ -86,19 +139,24 @@ jobs:
           sudo apt-get install -y ninja-build libcurl4-openssl-dev clang \
             libwayland-dev wayland-protocols libwayland-bin libxkbcommon-dev \
             libdecor-0-dev pkg-config \
+            libxcb1-dev libxcb-xkb-dev libxkbcommon-x11-dev \
+            libxcb-randr0-dev libxcb-xfixes0-dev libxcb-cursor-dev \
+            libxcb-icccm4-dev libxcb-xinput-dev libxcb-xtest0-dev \
             libfreetype-dev libharfbuzz-dev libfontconfig-dev \
             fonts-dejavu-core fonts-dejavu-extra fonts-noto-color-emoji \
-            fonts-droid-fallback
+            fonts-droid-fallback libwebkit2gtk-4.1-dev
+          sudo apt-get remove -y xdg-desktop-portal-gtk xdg-desktop-portal
 
       # What the one lane that runs the backend needs on top, and none of it is
       # a build dependency: nothing links the loader or Mesa's software
-      # rasterizer - volk opens libvulkan.so.1 by name at runtime - and Weston
-      # is the compositor the tests open their windows on.
-      - name: Install the Vulkan runtime and a compositor
+      # rasterizer - volk opens libvulkan.so.1 by name at runtime - Weston is
+      # the compositor the Wayland tests open their windows on, and Xvfb the X
+      # server the X11 ones do.
+      - name: Install the Vulkan runtime, a compositor and an X server
         if: matrix.vulkan
         run: >
           sudo apt-get install -y mesa-vulkan-drivers libvulkan1 vulkan-tools
-          weston
+          weston xvfb
 
       # Before the build, not before the test. NanoTest discovers cases by
       # running every test binary with --list-tests at build time, so a lane
@@ -129,30 +187,224 @@ jobs:
         with:
           arch: ${{ matrix.msvc-arch }}
 
-      # No target uses C++20 modules; the scan pass is dead weight. Remove
-      # this flag if modules are ever adopted.
+      # The clang-cl that ships inside Visual Studio, not whichever one is first
+      # on PATH. The image's standalone LLVM moves on its own schedule, and an
+      # MSVC STL newer than it refuses to compile (STL1000: "expected Clang 22
+      # or newer"), which is how the x64 image's LLVM 20 broke when MSVC 14.52
+      # arrived. Visual Studio's own is the one its STL was released against.
+      # CMake takes CC and CXX as the compilers on a first configure; see
+      # "Continuous integration" in Docs/Build.md.
+      - name: Use Visual Studio's clang-cl
+        if: matrix.clang-cl
+        run: |
+          $clang = "$env:VCINSTALLDIR\Tools\Llvm\${{ matrix.clang-cl }}\bin\clang-cl.exe"
+          if (-not (Test-Path $clang)) { throw "No clang-cl at $clang" }
+          & $clang --version
+          "CC=$clang" >> $env:GITHUB_ENV
+          "CXX=$clang" >> $env:GITHUB_ENV
+
+      # ccache is the launcher for every language the lane compiles, which on
+      # macOS includes Objective-C++. Windows embeds debug info in each object
+      # (/Z7): the default /Zi writes one PDB per target that every translation
+      # unit appends to, which no per-object cache can restore. EACP_CI_BUILD
+      # leaves the PCH off for the same reason - ccache cannot cache MSVC's at
+      # all - and a hit saves the whole compile where the image saved a third.
+      # No target uses C++20 modules; the scan pass is dead weight. Remove that
+      # flag if modules are ever adopted. Warnings are errors on every lane.
       - name: Configure
-        run: cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Debug -DEACP_CI_BUILD=ON -DCMAKE_CXX_SCAN_FOR_MODULES=OFF ${{ matrix.cmake-flags }}
+        run: >
+          cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DEACP_CI_BUILD=ON
+          -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+          -DCMAKE_CXX_SCAN_FOR_MODULES=OFF
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          ${{ runner.os == 'macOS' && '-DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache' || '' }}
+          ${{ runner.os == 'Windows' && '-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded' || '' }}
+          ${{ matrix.cmake-flags }}
 
       - name: Build
         run: cmake --build build
 
+      # The webview-x11 groups are the GTK WebView's, whose helper needs an X
+      # server; they run in the Vulkan lane's Xvfb step. No other platform
+      # has the label, so the filter leaves their suites whole.
       - name: Test
         if: ${{ !matrix.vulkan }}
-        run: ctest --test-dir build --output-on-failure -j 4
+        run: ctest --test-dir build --output-on-failure -j 4 -LE webview-x11
+
+      # A test binary that crashes on macOS logs only its signal; the stack is
+      # in the report ReportCrash writes, so a failed lane keeps those.
+      - name: Upload macOS crash reports
+        if: failure() && runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: crash-reports-macos
+          path: |
+            ~/Library/Logs/DiagnosticReports/*.ips
+            ~/Library/Logs/DiagnosticReports/*.crash
+          if-no-files-found: warn
 
       # Inside a headless Weston session, with headless mode off so windows
       # really open: the Wayland window tests and the swapchain present tests
       # run for real, and EACP_REQUIRE_DISPLAY turns their self-skip into a
       # failure so a lane whose compositor never came up cannot report green.
       # The build above still ran headless, which is what NanoTest's build-time
-      # test discovery wants.
+      # test discovery wants. The three X11 suites are left out here: each
+      # prefers X11 by its own default, and there is no X server in this
+      # session. So are the WebView's webview-x11 groups, for the same reason.
       - name: Test under Weston
         if: matrix.vulkan
         env:
           EACP_HEADLESS: '0'
           EACP_REQUIRE_DISPLAY: '1'
-        run: Scripts/with-weston ctest --test-dir build --output-on-failure -j 4
+        run: >
+          Scripts/with-weston ctest --test-dir build --output-on-failure -j 4
+          -E '^(X11|EmbeddedView|NativeChildSurface)(/|$)' -LE webview-x11
+
+      # The same windows on the other window system: an Xvfb with no window
+      # manager, which is the harshest X11 target there is, and the swapchain
+      # presenting over VK_KHR_xcb_surface. Only the suites that open windows
+      # run again; everything else already ran above.
+      - name: Test under Xvfb
+        if: matrix.vulkan
+        env:
+          EACP_HEADLESS: '0'
+          EACP_REQUIRE_DISPLAY: '1'
+        run: >
+          Scripts/with-xvfb ctest --test-dir build --output-on-failure -j 4
+          -R '^(X11|EmbeddedView|NativeChildSurface|Present)(/|$)'
+
+      # The WebView on WebKitGTK: every WebViewTests group and the helper's own
+      # WebViewGtk cases (the page embedded over XEmbed, its keys, its crash),
+      # all labelled webview-x11, and --no-tests=error fails the step if the
+      # GTK backend went missing rather than letting it pass empty. Ubuntu
+      # restricts the unprivileged user namespaces WebKit's bubblewrap sandbox
+      # needs, so the sandbox is turned off here and nowhere else.
+      - name: Test the WebView under Xvfb
+        if: matrix.vulkan
+        env:
+          EACP_HEADLESS: '0'
+          EACP_REQUIRE_DISPLAY: '1'
+          WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS: '1'
+        run: >
+          Scripts/with-xvfb ctest --test-dir build --output-on-failure -j 4
+          -L webview-x11 --no-tests=error
+
+      # lavapipe is a 1.3 device; this forces the render-pass path a Vulkan 1.1
+      # device takes, so both paths stay covered.
+      - name: Test the GPU suite on render passes
+        if: matrix.vulkan
+        env:
+          EACP_HEADLESS: '0'
+          EACP_REQUIRE_DISPLAY: '1'
+          EACP_VK_RENDER_PASSES: '1'
+        run: Scripts/with-weston build/Tests/GPU/GPUTests
+
+  # The WebView module's other Linux backend, WPE WebKit 2.0 in process, kept
+  # building beside the WebKitGTK one the matrix lanes run (the configure names
+  # it with -DEACP_LINUX_WEBVIEW_BACKEND=wpe). Ubuntu packages no
+  # WPE WebKit 2.0 (the WPE Platform API the backend is written against), so
+  # this lane runs in a Debian sid container, where libwpewebkit-2.0-dev is,
+  # and is a job of its own rather than a matrix entry because the matrix lanes
+  # install onto the runner itself. The package list is Dockerfile.webview's,
+  # less the debugger. The whole suite runs headless first, then again under
+  # Weston and the window suites under Xvfb, as the Linux Clang Vulkan lane
+  # does, so the page presenting through its WebViewSurface (the
+  # WebViewPresent group) runs on both window systems on lavapipe.
+  # EACP_REQUIRE_WEBVIEW fails the configure if WPE went missing, rather than
+  # letting the module quietly drop out. WebKit's bubblewrap sandbox cannot
+  # start in an unprivileged container, so it is turned off.
+  build-linux-webview:
+    name: Linux WebView
+    runs-on: ubuntu-latest
+    container: debian:sid
+
+    env:
+      CCACHE_DEPEND: '1'
+      EACP_HEADLESS: '1'
+      EACP_REQUIRE_FONTS: '1'
+      EACP_REQUIRE_GPU: '1'
+      EACP_VK_SOFTWARE: '1'
+      WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS: '1'
+
+    steps:
+      # Before the checkout, so it has git to clone with, and before the cache
+      # step, which finds ccache already installed (there is no sudo here for
+      # it to install one with) and needs zstd for the Actions cache.
+      - name: Install dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates ccache clang cmake curl g++ gcc \
+            git ninja-build pkg-config zstd \
+            libcurl4-openssl-dev libdecor-0-dev libwayland-bin \
+            libwayland-dev wayland-protocols libxkbcommon-dev \
+            libxcb1-dev libxcb-xkb-dev libxkbcommon-x11-dev \
+            libxcb-randr0-dev libxcb-xfixes0-dev libxcb-cursor-dev \
+            libxcb-icccm4-dev libxcb-xinput-dev libxcb-xtest0-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig-dev fontconfig \
+            fonts-dejavu-core fonts-dejavu-extra fonts-noto-color-emoji \
+            fonts-droid-fallback \
+            libvulkan1 mesa-vulkan-drivers vulkan-tools weston xvfb \
+            libwpewebkit-2.0-dev
+
+      - uses: actions/checkout@v6
+
+      # The container runs as root over a checkout the runner's user owns.
+      - name: Trust the checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Set up the compiler cache
+        uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d # v1.2.24
+        with:
+          key: linux-webview-gcc
+          max-size: 1G
+          evict-old-files: job
+          install: detect
+          save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/develop' }}
+
+      - name: Show WPE WebKit, the Vulkan device and the fonts
+        run: |
+          pkg-config --modversion wpe-webkit-2.0 wpe-platform-2.0
+          vulkaninfo --summary
+          fc-match monospace
+          fc-match sans-serif
+          fc-list : family | sort -u
+
+      - name: Configure
+        run: >
+          cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DEACP_CI_BUILD=ON
+          -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+          -DCMAKE_CXX_SCAN_FOR_MODULES=OFF
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
+          -DEACP_REQUIRE_WEBVIEW=ON -DEACP_LINUX_WEBVIEW_BACKEND=wpe
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -j 4
+
+      # The Linux Clang Vulkan lane's two display steps, with the same
+      # filters: everything but the X11 suites under Weston, then the suites
+      # that open windows, WebViewPresent among them, under Xvfb.
+      - name: Test under Weston
+        env:
+          EACP_HEADLESS: '0'
+          EACP_REQUIRE_DISPLAY: '1'
+        run: >
+          Scripts/with-weston ctest --test-dir build --output-on-failure -j 4
+          -E '^(X11|EmbeddedView|NativeChildSurface)(/|$)'
+
+      - name: Test under Xvfb
+        env:
+          EACP_HEADLESS: '0'
+          EACP_REQUIRE_DISPLAY: '1'
+        run: >
+          Scripts/with-xvfb ctest --test-dir build --output-on-failure -j 4
+          -R '^(X11|EmbeddedView|NativeChildSurface|Present|WebViewPresent)(/|$)'
 
   build-ios:
     name: iOS Simulator
@@ -169,6 +421,48 @@ jobs:
           -DCMAKE_OSX_ARCHITECTURES=arm64
           -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO
           -DEACP_CI_BUILD=ON
+          -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
 
       - name: Build
-        run: cmake --build build --config Debug -- -sdk iphonesimulator
+        run: cmake --build build --config RelWithDebInfo -- -sdk iphonesimulator
+
+  # The one Android build anything is checked against: the NDK it installs, the
+  # toolchain file -DCMAKE_SYSTEM_NAME=Android alone selects, and HelloGPU,
+  # which pulls Core, Graphics, GPU, Text and the SPIR-V compiler through the
+  # NDK's clang, with HelloNetwork beside it for the JNI network backend. The
+  # configure also writes the Android Studio project, so the Gradle templates
+  # are exercised; nothing runs it. RelWithDebInfo, like every lane;
+  # Studio's Run builds its own Debug.
+  build-android:
+    name: Android arm64-v8a
+    runs-on: ubuntu-latest
+    env:
+      NDK_VERSION: 30.0.16248370
+
+    steps:
+      - uses: actions/checkout@v6
+
+      # The runner's SDK carries sdkmanager and a few older NDKs, and names
+      # one of them in ANDROID_NDK_HOME; the configure names the one it
+      # installed, which an app locking its NDK does the same way. Ninja is
+      # the generator; the resource embedder's generator is built for the host
+      # with the runner's own compiler.
+      - name: Install Ninja, the NDK and a platform
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" "platforms;android-35"
+
+      - name: Configure
+        run: cmake -G Ninja -B build -DCMAKE_SYSTEM_NAME=Android -DEACP_ANDROID_NDK_VERSION=$NDK_VERSION -DCMAKE_BUILD_TYPE=RelWithDebInfo -DEACP_CI_BUILD=ON -DCMAKE_COMPILE_WARNING_AS_ERROR=ON -DCMAKE_CXX_SCAN_FOR_MODULES=OFF
+
+      # What a configure that names nothing picks: the newest NDK and the
+      # newest platform in the SDK, with no NDK variable to point elsewhere.
+      - name: Configure with the newest NDK and platform
+        run: |
+          unset ANDROID_NDK_HOME ANDROID_NDK_ROOT ANDROID_NDK
+          cmake -G Ninja -B build-floating -DCMAKE_SYSTEM_NAME=Android -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_SCAN_FOR_MODULES=OFF
+          grep -A2 "compileSdk" build-floating/AndroidStudio/HelloGPU/build.gradle.kts
+
+      - name: Build
+        run: cmake --build build --target HelloGPU HelloNetwork

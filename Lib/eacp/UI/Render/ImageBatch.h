@@ -6,12 +6,6 @@
 
 namespace eacp::UI
 {
-// A unit-quad corner, each component 0 or 1, mapped onto every image's box.
-struct ImageVertex
-{
-    float corner[2];
-};
-
 // One image. Everything that differs from quad to quad lives here, so a run of
 // them out of one texture is a single instanced draw rather than a draw apiece.
 struct ImageInstance
@@ -29,6 +23,19 @@ struct ImageInstance
     // Multiplied into the sample. Opaque white draws the image as it is; the
     // alpha is where an opacity goes.
     float tint[4];
+
+    // What the tinted colour is pulled towards, by this colour's own alpha.
+    // The sample's alpha is left as it was, so a transparent texel stays
+    // transparent. Transparent black pulls nothing.
+    float mix[4];
+
+    // The rounded rect the quad is cut to, as its centre and half-size in
+    // points, and its four radii clockwise from the top-left. An uncut quad
+    // carries a square rect a device pixel larger than itself, and never less
+    // than a point, which every fragment is far enough inside to read one.
+    float cutCentre[2];
+    float cutHalfSize[2];
+    float cutRadii[4];
 };
 
 // Draws images as textured quads, batched and instanced by texture.
@@ -67,14 +74,18 @@ public:
 
     // Whether a flush would draw anything, which is what a caller ordering this
     // renderer against another one has to know.
-    bool isEmpty() const { return instances.empty(); }
+    bool isEmpty() const;
 
     // How many draws this batch has issued since begin(): one per run of quads
     // out of one texture. The figure that says what a screen of pictures costs
     // beyond its shapes.
-    int getDrawCount() const { return draws; }
+    int getDrawCount() const;
 
     void setLogicalSize(Point size);
+
+    // Device pixels per point, which is how wide a rounded cut's edge ramp is:
+    // half a device pixel each side, as a shape's is.
+    void setPixelScale(float scale);
 
     // Draws what is queued and then clips the pass, so that what was issued
     // before the call escapes the new clip. Render-target *pixels*, matching
@@ -88,13 +99,20 @@ public:
     void setClipMask(const ClipMask& mask);
 
     // The `uv` rect of `texture`, in normalised coordinates, stretched to
-    // `destination` and multiplied by `tint`. The texture is referred to and
+    // `destination`, multiplied by `tint`, and its colour pulled towards
+    // `mix` by mix's alpha -- see ImageStyle. The texture is referred to and
     // not retained, so it has to outlive the flush -- which the recording that
     // holds it sees to.
+    //
+    // `corners`, when rounded, cuts the quad to a rounded rect in the same
+    // space -- a per-instance distance field, so quads cut by different shapes
+    // still share a draw.
     void draw(const GPU::Texture& texture,
               const Rect& destination,
               const Rect& uv,
-              const Color& tint);
+              const Color& tint,
+              const RoundedRect& corners = {},
+              const Color& mix = Color::transparent());
 
     static void forEachShaderGraph(const GPU::ShaderGraphVisitor& visit);
 
@@ -109,6 +127,7 @@ private:
     ClipMask clip;
 
     Point logicalSize;
+    float pixelScale = 1.f;
     int sampleCount = 1;
     GPU::PixelFormat colorFormat = GPU::PixelFormat::BGRA8Unorm;
 

@@ -2,14 +2,13 @@
 
 #include "WaylandInput-Linux.h"
 
+#include <eacp/Core/Threads/Thread.h>
+
 #include <algorithm>
 #include <cerrno>
 #include <csignal>
-#include <cstdio>
 #include <fcntl.h>
-#include <mutex>
 #include <poll.h>
-#include <thread>
 #include <unistd.h>
 
 namespace eacp::Graphics
@@ -31,9 +30,11 @@ constexpr auto waylandClipboardTimeout = Time::MS {2000};
 // would take the process with it. Process-Posix.cpp does the same.
 void waylandIgnoreBrokenPipes()
 {
-    static auto once = std::once_flag {};
-
-    std::call_once(once, [] { std::signal(SIGPIPE, SIG_IGN); });
+    [[maybe_unused]] static const auto ignored = []
+    {
+        std::signal(SIGPIPE, SIG_IGN);
+        return true;
+    }();
 }
 
 int waylandMillisecondsLeft(Time::Deadline deadline)
@@ -86,33 +87,6 @@ void waylandWriteAll(int fd, const std::string& data)
         // EPIPE: the reader gave up, which is its right.
         return;
     }
-}
-
-// RFC 8089 with RFC 3986 escaping: a path with a space in it is not a URI.
-std::string waylandFileUri(const std::string& path)
-{
-    auto uri = std::string {"file://"};
-
-    for (auto character: path)
-    {
-        const auto byte = (unsigned char) character;
-        const auto unreserved =
-            (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
-            || (byte >= '0' && byte <= '9') || byte == '-' || byte == '_'
-            || byte == '.' || byte == '~' || byte == '/';
-
-        if (unreserved)
-        {
-            uri += (char) byte;
-            continue;
-        }
-
-        char escaped[4] = {};
-        std::snprintf(escaped, sizeof(escaped), "%%%02X", byte);
-        uri += escaped;
-    }
-
-    return uri;
 }
 } // namespace
 
@@ -230,7 +204,7 @@ WaylandClipboard::WaylandClipboard(WaylandDisplay& displayToUse)
     backend.getText = [this] { return getText(); };
     backend.hasText = [this] { return hasText(); };
 
-    Clipboard::setBackend(std::move(backend));
+    linuxInstallClipboard(LinuxWindowSystem::Wayland, std::move(backend));
 
     // Eagerly, before anything else on this connection asks for one.
     ensureDevice();
@@ -238,7 +212,7 @@ WaylandClipboard::WaylandClipboard(WaylandDisplay& displayToUse)
 
 WaylandClipboard::~WaylandClipboard()
 {
-    Clipboard::clearBackend();
+    linuxClearClipboard(LinuxWindowSystem::Wayland);
 
     destroySource();
     destroyOffers();
@@ -355,15 +329,15 @@ void WaylandClipboard::sendSelection(int fd)
 {
     auto payload = sourceData;
 
-    std::thread(
+    Threads::launch(
         [payload, fd]
         {
             if (payload != nullptr)
                 waylandWriteAll(fd, *payload);
 
             ::close(fd);
-        })
-        .detach();
+        },
+        {.name = "Clipboard Send", .joinAtShutdown = false});
 }
 
 // Something else took the selection; this source will never be asked again.
@@ -425,13 +399,7 @@ bool WaylandClipboard::copyFiles(const Vector<std::string>& paths)
     if (paths.empty())
         return false;
 
-    auto list = std::string {};
-
-    // CRLF, as text/uri-list is specified.
-    for (const auto& path: paths)
-        list += waylandFileUri(path) + "\r\n";
-
-    return offerSelection(std::move(list), waylandUriListMimes);
+    return offerSelection(linuxUriList(paths), waylandUriListMimes);
 }
 
 std::string WaylandClipboard::getText()

@@ -4,7 +4,10 @@
 
 #include "ScriptHost.h"
 
-#include <eacp/Graphics/Graphics.h>
+#include <eacp/Core/Threads/Async.h>
+#include <eacp/Core/Utils/Range.h>
+#include <eacp/Graphics/Image/Image.h>
+#include <eacp/Graphics/View/View.h>
 
 namespace eacp::Graphics
 {
@@ -153,6 +156,25 @@ public:
         // the user is the one wrong answer.
         bool loadDeclinedPopupsInline = true;
 
+        // Origins whose pages may post to message handlers and get the window
+        // bridges. Every page message is checked against its sender before
+        // any handler runs: the framework's own (__eacpBridge and so every
+        // bound API method and armFileDrag, __eacpKeyEvent, the window-drag
+        // and window-control bridges) and the app's alike. A message from
+        // anywhere else is dropped, so a remote page, or a foreign iframe, in
+        // this view cannot drive the app or the window hosting it — inside a
+        // plugin editor, the DAW's.
+        //
+        // Empty, the default, means only the content the view serves itself:
+        // pages on one of its own `schemes` / `streamingSchemes` (the embedded
+        // scheme included), the Vite dev server when Embedded picked it, and
+        // the document loadHTML loads without a base URL. A UI served from
+        // anywhere else — a remote site, or loadHTML with an http(s) base URL
+        // — has to list its origin here: "https://example.com", or with an
+        // explicit port, "http://localhost:8080". "*" trusts every origin,
+        // which is the behaviour before this option existed.
+        Vector<std::string> trustedOrigins;
+
         // macOS/iOS: back this WebView with a non-persistent (in-memory)
         // WKWebsiteDataStore instead of the app-wide default store. Two
         // effects: nothing the page stores (cookies, localStorage, caches)
@@ -190,6 +212,17 @@ public:
         // are handled by the page/browser and never forwarded. iOS has no
         // hardware-key chain to feed, so it is a no-op there.
         bool forwardUnhandledKeys = false;
+
+        // Ask the user before a page gets the camera or microphone. Off (the
+        // default) grants every getUserMedia request once the app itself has
+        // OS permission, which suits an app whose pages are its own UI. A
+        // general browser loads arbitrary sites and should turn this on: macOS
+        // 12+ answers WKPermissionDecisionPrompt so WebKit shows its own
+        // per-origin prompt, and Windows leaves PermissionRequested at its
+        // default so WebView2 shows its prompt. macOS 11 has no prompt to
+        // defer to (only the private _WKCaptureDevices SPI), so there the
+        // request is denied.
+        bool promptForMediaCapture = false;
 
         // Keep requestAnimationFrame-driven content advancing while the view is
         // off-screen, so an animated canvas (a spectrum analyser, a meter, a
@@ -237,10 +270,7 @@ public:
     // than a defaulted callback argument: the one-argument call has to be
     // the virtual the bridge reaches through a ScriptHost&, and a default
     // argument on the two-argument overload would make that call ambiguous.
-    void evaluateJavaScript(const std::string& script) override
-    {
-        evaluateJavaScript(script, nullptr);
-    }
+    void evaluateJavaScript(const std::string& script) override;
 
     // Awaitable wrapper around evaluateJavaScript. The returned Async
     // resolves with the script result string, or rejects with the
@@ -262,7 +292,7 @@ public:
 
     // View snapshot hooks: the page is async-only, so renderToImageAsync folds it
     // in via takeSnapshot. renderToImage (sync) leaves the web region blank.
-    bool hasAsyncContent() const override { return true; }
+    bool hasAsyncContent() const override;
     void captureAsyncContent(float scale, std::function<void(Image)> done) override;
 
     void zoomIn();
@@ -282,6 +312,8 @@ public:
     // true on macOS/iOS, where WKWebView ships with the OS. On Windows it
     // probes for the Microsoft Edge WebView2 Runtime, which Windows 11 and
     // most updated Windows 10 machines have but which is not guaranteed.
+    // On Linux (WebKitGTK) it needs eacp-webkit-helper beside the module, an
+    // X server, and a window system other than Wayland.
     // Call this before constructing a WebView to fail gracefully (e.g. prompt
     // the user to install the runtime) instead of hitting a silent
     // environment-creation failure later.
@@ -339,6 +371,14 @@ public:
     std::function<void(FileDragPoint)> onFileDragEnded = [](auto&&) {};
     std::function<void()> onClose = [] {};
 
+    // Downloads (Apple platforms, macOS 11.3+ / iOS 14.5+). A navigation to
+    // something WebKit can't display, or an anchor marked `download`, becomes
+    // a download into the user's Downloads directory under a collision-free
+    // name; these report where it landed / why it died. On Windows, WebView2
+    // runs its own download UI and these never fire.
+    std::function<void(const std::string& path)> onDownloadFinished = [](auto&&) {};
+    std::function<void(const std::string& error)> onDownloadFailed = [](auto&&) {};
+
     // Fired (with Options::forwardUnhandledKeys) for every key event the page
     // did not consume. Return true to consume it here; returning false sends
     // it on up the native responder chain to whatever hosts the view.
@@ -372,6 +412,15 @@ protected:
     void mouseExited(const MouseEvent&) override;
     void mouseWheel(const MouseEvent&) override;
 
+    // For the same reason WebView2 has no drop target of its own on Windows:
+    // the host window routes OS file drags here and these hand them on to the
+    // browser, so the page gets the HTML5 drag events a WKWebView gets
+    // natively. No-ops on macOS/iOS.
+    bool fileDragEnter(const Vector<std::string>& files, Point position) override;
+    bool fileDragMove(const Vector<std::string>& files, Point position) override;
+    void fileDragExit() override;
+    void filesDropped(const Vector<std::string>& files, Point position) override;
+
 private:
     friend struct WebViewNativeAccess;
 
@@ -390,11 +439,5 @@ private:
     std::shared_ptr<Native> impl;
 };
 
-inline WebView::Options embeddedOptions(std::string category)
-{
-    auto options = WebView::Options {};
-    options.embedded.enabled = true;
-    options.embedded.provider = fromResEmbed(std::move(category));
-    return options;
-}
+WebView::Options embeddedOptions(std::string category);
 } // namespace eacp::Graphics

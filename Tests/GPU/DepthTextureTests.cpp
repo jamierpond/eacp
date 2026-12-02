@@ -1,5 +1,7 @@
 #include "Common.h"
 
+#include <cmath>
+
 // TextureDescriptor::sampleableDepth and the shader slot it feeds:
 // ShaderBuilder::depthTexture, bound with
 // RenderPass::setFragmentDepthTexture. The pair is what lets a later pass read
@@ -38,6 +40,8 @@ using namespace nano;
 using namespace eacp;
 using namespace eacp::GPU;
 
+namespace DepthTextureTests
+{
 namespace
 {
 constexpr auto viewWidth = 8;
@@ -65,9 +69,12 @@ struct QuadVertex
     float uv[2];
 };
 } // namespace
+} // namespace DepthTextureTests
 
-EACP_SHADER_VALUE(QuadVertex, Float2)
+EACP_SHADER_VALUE(DepthTextureTests::QuadVertex, Float2)
 
+namespace DepthTextureTests
+{
 namespace
 {
 constexpr QuadVertex fullQuad[] = {
@@ -400,3 +407,4 @@ auto tFloatTargetKeepsItsPrecision =
         check(view.values[i] != 1.f);
     }
 };
+} // namespace DepthTextureTests

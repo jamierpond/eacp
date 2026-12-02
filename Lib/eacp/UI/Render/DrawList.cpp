@@ -2,6 +2,36 @@
 
 namespace eacp::UI
 {
+ShadowShape::ShadowShape(const Rect& boxToUse,
+                         float cornerRadius,
+                         Point offsetToUse,
+                         float blurRadiusToUse,
+                         float spreadToUse,
+                         bool insetToUse)
+    : ShadowShape(boxToUse,
+                  CornerRadii::all(cornerRadius),
+                  offsetToUse,
+                  blurRadiusToUse,
+                  spreadToUse,
+                  insetToUse)
+{
+}
+
+ShadowShape::ShadowShape(const Rect& boxToUse,
+                         const CornerRadii& radiiToUse,
+                         Point offsetToUse,
+                         float blurRadiusToUse,
+                         float spreadToUse,
+                         bool insetToUse)
+    : box(boxToUse)
+    , radii(radiiToUse)
+    , offset(offsetToUse)
+    , blurRadius(blurRadiusToUse)
+    , spread(spreadToUse)
+    , inset(insetToUse)
+{
+}
+
 void DrawList::clear()
 {
     commands.clear();
@@ -92,5 +122,55 @@ void DrawList::addClip(const ClipDraw& clip)
 void DrawList::addFence()
 {
     append(DrawCommand::Kind::Fence, 0);
+}
+
+bool DrawList::isEmpty() const
+{
+    return commands.empty();
+}
+
+Vector<Text::PlacedGlyph>& DrawList::glyphStorage()
+{
+    return glyphs;
+}
+
+const Vector<DrawCommand>& DrawList::getCommands() const
+{
+    return commands;
+}
+
+const Vector<ShapeDraw>& DrawList::getShapes() const
+{
+    return shapes;
+}
+
+const Vector<Text::PlacedGlyph>& DrawList::getGlyphs() const
+{
+    return glyphs;
+}
+
+const Vector<GlyphRun>& DrawList::getGlyphRuns() const
+{
+    return glyphRuns;
+}
+
+const Vector<MeshDraw>& DrawList::getMeshes() const
+{
+    return meshes;
+}
+
+const Vector<LayerDraw>& DrawList::getLayers() const
+{
+    return layers;
+}
+
+const Vector<ImageDraw>& DrawList::getImages() const
+{
+    return images;
+}
+
+const Vector<ClipDraw>& DrawList::getClips() const
+{
+    return clips;
 }
 } // namespace eacp::UI

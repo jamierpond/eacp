@@ -35,14 +35,36 @@ add_subdirectory(AspectLock)
 # because a row is something a model paints rather than something the tree holds.
 add_subdirectory(WidgetGallery)
 
+# One Graphics::MenuBar through setApplicationMenuBar, its items greying and
+# ticking from state the window prints: the system bar on macOS, the window's
+# on Windows, and on Linux a bar drawn in the window above the content.
+add_subdirectory(MenuBarDemo)
+
 # The OnlineResources registry as a list: DownloadAndPlay's clips, each with
 # whether it is on disk, a progress bar while one is fetched, and one button
 # that empties the folder both apps share.
 add_subdirectory(ResourceMonitor)
 
-# An SVG document drawn twice in one window: native shape layers on the left,
-# the component tier's coverage masks on the right, for comparing the two on
-# screen and for reading what a real document costs the atlas.
-if (EACP_HAS_CONTEXT)
-    add_subdirectory(SVGDocument)
-endif ()
+# Every finger as a disc labelled with its id, position and radius, the count
+# and the safe-area insets in a corner: View's touch API, with the mouse as one
+# finger on a desktop.
+add_subdirectory(TouchDemo)
+
+# Every control of a game controller doing something visible, through
+# GameInput's gamepads: a disc the sticks move and aim, triggers that fire and
+# shield, buttons that each do a thing and announce it, and a panel of all
+# fifteen buttons and six axes named as the controller's family prints them.
+add_subdirectory(GamepadDemo)
+
+# A gallery of SVG documents through the component tier, one at a time, with
+# what each one costs the coverage atlas read out beneath it.
+add_subdirectory(SVGDocument)
+
+# GPUComponent under stress: six kinds of custom GPU rendering inside the tree,
+# up to 64 at once in a scrolling grid, stacked under widgets and a captured
+# group, and added, deleted and reparented while they animate.
+add_subdirectory(GPUComponents)
+
+# A layout function rebuilt and reloaded on save under EACP_HOT_RELOAD, and
+# compiled into the app as it stands otherwise.
+add_subdirectory(HotReload)

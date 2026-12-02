@@ -6,19 +6,44 @@
 
 #include "../Device/Device.h"
 
+#include <eacp/Core/Threads/Mutex.h>
 #include <eacp/Core/Threads/ThreadUtils.h>
+#include <eacp/Core/Utils/Environment.h>
+#include <eacp/Core/Utils/Singleton.h>
 #include <eacp/Core/Utils/Strings.h>
+#include <eacp/Graphics/Graphics/SharedDevices.h>
 
 #include <d3dcompiler.h>
 
 #include <algorithm>
 #include <cassert>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 
 namespace eacp::GPU
 {
+constexpr UINT intelVendorId = 0x8086;
+constexpr UINT intelDeviceFamilyMask = 0xFF00;
+
+// Dawn's "Gen 7" Intel device families (src/dawn/gpu_info.json), which it
+// refuses Direct3D 12 on for the same driver fault.
+constexpr UINT intelGen7DeviceFamilies[] = {
+    0x0100, 0x0400, 0x0A00, 0x0C00, 0x0D00, 0x0F00};
+
+bool isIntelAdapterWhoseDirect3D12LosesItsDevice(UINT vendorId, UINT deviceId)
+{
+    if (vendorId != intelVendorId)
+        return false;
+
+    const auto family = deviceId & intelDeviceFamilyMask;
+
+    return std::find(std::begin(intelGen7DeviceFamilies),
+                     std::end(intelGen7DeviceFamilies),
+                     family)
+           != std::end(intelGen7DeviceFamilies);
+}
+
 namespace
 {
 // How many textures can exist at once. It is a descriptor each, held for the
@@ -48,16 +73,6 @@ constexpr std::size_t constantPageBytes = 64 * 1024;
 // handful more and then stops.
 constexpr std::size_t uploadChunkBytes = 1024 * 1024;
 
-// Whether an EACP_D3D12_* environment switch is set to anything but "0".
-bool environmentFlag(const char* name)
-{
-    std::size_t length = 0;
-    char value[8] = {};
-
-    return getenv_s(&length, value, sizeof(value), name) == 0 && length > 1
-           && value[0] != '0';
-}
-
 // EACP_D3D12_WARP=1 skips the hardware adapter and takes the software one. It
 // is a debugging affordance and worth the four lines: WARP is the reference
 // implementation, so an app that misbehaves on a GPU and behaves on WARP has
@@ -66,7 +81,52 @@ bool environmentFlag(const char* name)
 // answered, never a way to run.
 bool forcesWarp()
 {
-    return environmentFlag("EACP_D3D12_WARP");
+    return getEnvFlag("EACP_D3D12_WARP");
+}
+
+// The adapter D3D12CreateDevice(nullptr, ...) picks is the first one DXGI
+// enumerates, so it can be identified without creating a device on it.
+std::optional<DXGI_ADAPTER_DESC1> describeDefaultAdapter()
+{
+    auto factory = winrt::com_ptr<IDXGIFactory4>();
+
+    if (FAILED(CreateDXGIFactory2(0, __uuidof(IDXGIFactory4), factory.put_void())))
+        return std::nullopt;
+
+    auto adapter = winrt::com_ptr<IDXGIAdapter1>();
+
+    if (FAILED(factory->EnumAdapters1(0, adapter.put())))
+        return std::nullopt;
+
+    auto description = DXGI_ADAPTER_DESC1 {};
+
+    if (FAILED(adapter->GetDesc1(&description)))
+        return std::nullopt;
+
+    return description;
+}
+
+bool isDefaultAdapterIntelWhoseDirect3D12LosesItsDevice()
+{
+    const auto description = describeDefaultAdapter();
+
+    return description.has_value()
+           && isIntelAdapterWhoseDirect3D12LosesItsDevice(description->VendorId,
+                                                          description->DeviceId);
+}
+
+bool usesSoftwareRenderer()
+{
+    if (forcesWarp())
+        return true;
+
+    if (!isDefaultAdapterIntelWhoseDirect3D12LosesItsDevice())
+        return false;
+
+    LOG("D3D12: this Intel graphics generation loses its Direct3D 12 device "
+        "shortly after start (Intel support article 000057520), so the "
+        "software renderer is used instead");
+    return true;
 }
 
 winrt::com_ptr<ID3D12Resource> makeProbeResource(ID3D12Device* device,
@@ -266,6 +326,49 @@ bool acceptsRecording(ID3D12Device* device, Record&& record)
     return SUCCEEDED(list->Close());
 }
 
+// The PCI id and the four-character code ("QCOM") Qualcomm adapters report.
+constexpr UINT qualcommVendorIds[] = {0x5143, 0x4D4F4351};
+
+UINT adapterVendorId(ID3D12Device* device)
+{
+    auto factory = winrt::com_ptr<IDXGIFactory4>();
+    auto adapter = winrt::com_ptr<IDXGIAdapter1>();
+    auto description = DXGI_ADAPTER_DESC1 {};
+
+    if (FAILED(CreateDXGIFactory2(0, __uuidof(IDXGIFactory4), factory.put_void()))
+        || FAILED(factory->EnumAdapterByLuid(
+            device->GetAdapterLuid(), __uuidof(IDXGIAdapter1), adapter.put_void()))
+        || FAILED(adapter->GetDesc1(&description)))
+        return 0;
+
+    return description.VendorId;
+}
+
+// Unset, the adapter decides; "1" forces per-bind sampler tables (to check
+// whether an affected driver has been fixed) and "0" forces the static
+// fallback anywhere.
+std::optional<bool> samplerTablesOverride()
+{
+    return getEnvBool("EACP_D3D12_SAMPLER_TABLES");
+}
+
+// The sampler-table bug is not one a recording can reveal: the table binds and
+// draws, through the wrong sampler. Finding it by trial would mean rendering and
+// reading back on a throwaway device at every start, so it is found by adapter
+// instead - every Qualcomm adapter, which is where it was seen (Adreno, Windows
+// 11 26200) - with EACP_D3D12_SAMPLER_TABLES to overrule the guess either way.
+bool detectsSamplerTableBug(ID3D12Device* device)
+{
+    if (auto forced = samplerTablesOverride())
+        return !*forced;
+
+    const auto vendor = device != nullptr ? adapterVendorId(device) : 0;
+
+    return std::find(
+               std::begin(qualcommVendorIds), std::end(qualcommVendorIds), vendor)
+           != std::end(qualcommVendorIds);
+}
+
 // Asks the hardware driver, on a device made for the purpose, whether it will
 // take the two recordings the flags in DriverQuirks describe.
 //
@@ -282,19 +385,23 @@ bool acceptsRecording(ID3D12Device* device, Record&& record)
 // EACP_D3D12_QUIRKS=1 sets every flag without asking, so the routes around
 // them can be exercised on a driver that does not need them - WARP in CI,
 // for one.
-DriverQuirks probeDriverQuirks()
+DriverQuirks probeDriverQuirks(bool onSoftwareRenderer)
 {
     auto quirks = DriverQuirks {};
 
-    if (environmentFlag("EACP_D3D12_QUIRKS"))
+    if (getEnvFlag("EACP_D3D12_QUIRKS"))
     {
         quirks.noDepthResolve = true;
         quirks.noBoxedTextureCopy = true;
+        quirks.samplerTablesIgnoreOffset = !samplerTablesOverride().value_or(false);
         return quirks;
     }
 
-    if (forcesWarp())
+    if (onSoftwareRenderer)
+    {
+        quirks.samplerTablesIgnoreOffset = detectsSamplerTableBug(nullptr);
         return quirks;
+    }
 
     auto device = winrt::com_ptr<ID3D12Device>();
 
@@ -304,6 +411,7 @@ DriverQuirks probeDriverQuirks()
                                  device.put_void())))
         return quirks;
 
+    quirks.samplerTablesIgnoreOffset = detectsSamplerTableBug(device.get());
     quirks.noDepthResolve = !acceptsRecording(device.get(), recordDepthResolve);
     quirks.noBoxedTextureCopy =
         !acceptsRecording(device.get(), recordBoxedTextureCopy);
@@ -316,10 +424,14 @@ DriverQuirks probeDriverQuirks()
         LOG("D3D12: this driver refuses a boxed texture read-back; "
             "reading whole textures and cropping instead");
 
+    if (quirks.samplerTablesIgnoreOffset)
+        LOG("D3D12: sampler descriptor tables are not trusted on this adapter; "
+            "per-bind samplers fall back to a fixed static sampler");
+
     return quirks;
 }
 
-winrt::com_ptr<ID3D12Device> createHardwareOrWarpDevice()
+winrt::com_ptr<ID3D12Device> createHardwareOrWarpDevice(bool onSoftwareRenderer)
 {
     auto device = winrt::com_ptr<ID3D12Device>();
 
@@ -331,7 +443,7 @@ winrt::com_ptr<ID3D12Device> createHardwareOrWarpDevice()
         debug->EnableDebugLayer();
 #endif
 
-    if (!forcesWarp()
+    if (!onSoftwareRenderer
         && SUCCEEDED(D3D12CreateDevice(nullptr,
                                        D3D_FEATURE_LEVEL_11_0,
                                        __uuidof(ID3D12Device),
@@ -411,9 +523,8 @@ std::string describeAdapter(ID3D12Device* device)
 
     auto adapter = winrt::com_ptr<IDXGIAdapter1>();
 
-    if (FAILED(factory->EnumAdapterByLuid(device->GetAdapterLuid(),
-                                          __uuidof(IDXGIAdapter1),
-                                          adapter.put_void())))
+    if (FAILED(factory->EnumAdapterByLuid(
+            device->GetAdapterLuid(), __uuidof(IDXGIAdapter1), adapter.put_void())))
         return "unknown adapter";
 
     auto description = DXGI_ADAPTER_DESC1 {};
@@ -422,6 +533,25 @@ std::string describeAdapter(ID3D12Device* device)
         return "unknown adapter";
 
     return Strings::narrow(description.Description);
+}
+
+// What a per-bind sampler register holds when the driver cannot be given a
+// sampler table: linear filtering with repeat on every axis, which is bgfx's
+// default sampler state and so what most draws through such a register ask for.
+D3D12_STATIC_SAMPLER_DESC fallbackPerBindSampler(int slot,
+                                                 D3D12_SHADER_VISIBILITY visibility)
+{
+    D3D12_STATIC_SAMPLER_DESC sampler = {};
+    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    sampler.MaxLOD = D3D12_FLOAT32_MAX;
+    sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    sampler.BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
+    sampler.ShaderRegister = samplerRegister(slot);
+    sampler.ShaderVisibility = visibility;
+    return sampler;
 }
 
 winrt::com_ptr<ID3D12RootSignature>
@@ -457,37 +587,63 @@ void addRenderingDeviceReplacedListener(std::function<void()> listener);
 
 namespace eacp::GPU
 {
-D3D12Shared::D3D12Shared()
+void CommandContext::rewindUploads()
+{
+    for (auto& chunk: uploads)
+        chunk.used = 0;
+
+    uploadCursor = 0;
+}
+
+D3D12Shared::D3D12Shared(std::uint64_t firstGeneration)
+    : generation(firstGeneration)
 {
     createAll();
-
-    // A GPU reset kills the 2D layer's D3D11 device and this D3D12 device
-    // together. The graphics layer's recovery fires this listener after it
-    // re-established its own device; if ours died too (or never existed),
-    // rebuild it and every GPUView swapchain. The 2D layer also replaces its
-    // device voluntarily, so a healthy D3D12 device is left alone.
-    //
-    // Registered here rather than by Device, because there is one of these and
-    // there may be any number of Devices â€” a listener each would rebuild the
-    // swapchains once per Device.
-    Graphics::addRenderingDeviceReplacedListener(
-        []
-        {
-            auto& shared = getD3D12Shared();
-
-            if (shared.isValid()
-                && SUCCEEDED(shared.getDevice()->GetDeviceRemovedReason()))
-                return;
-
-            shared.recreateAfterDeviceLoss();
-
-            // The shared Device's context is what the swapchains below are
-            // rebuilt against, so it is renewed here and now. Every other
-            // Device renews on its own thread, at its next acquire().
-            getD3D12Context(Device::shared()).renewForNewDevice();
-            refreshAllGPUViewsForNewDevice();
-        });
 }
+
+namespace
+{
+// A GPU reset kills the 2D layer's D3D11 device and this D3D12 device
+// together. The graphics layer's recovery fires this listener after it
+// re-established its own device; if ours died too (or never existed), rebuild
+// it and every GPUView swapchain. The 2D layer also replaces its device
+// voluntarily, so a healthy D3D12 device is left alone.
+//
+// Registered once per image rather than by Device, because there is one
+// D3D12Shared and there may be any number of Devices — a listener each would
+// rebuild the swapchains once per Device — and rather than by D3D12Shared,
+// which a release builds again.
+void rebuildIfRenderingDeviceReplacedOursToo()
+{
+    auto& shared = getD3D12Shared();
+
+    if (shared.isValid() && SUCCEEDED(shared.getDevice()->GetDeviceRemovedReason()))
+        return;
+
+    shared.recreateAfterDeviceLoss();
+
+    // The shared Device's context is what the swapchains below are rebuilt
+    // against, so it is renewed here and now. Every other Device renews on its
+    // own thread, at its next acquire().
+    getD3D12Context(Device::shared()).renewForNewDevice();
+    refreshAllGPUViewsForNewDevice();
+}
+
+void listenToTheGraphicsLayer()
+{
+    Graphics::addRenderingDeviceReplacedListener(
+        rebuildIfRenderingDeviceReplacedOursToo);
+    Graphics::addSharedDevicesReleaseListener(releaseSharedGPUDevice);
+}
+
+ReleasableShared<D3D12Shared>& d3d12SharedHolder()
+{
+    return Singleton::getImmortal<ReleasableShared<D3D12Shared>>();
+}
+
+// Carried across a release; see the D3D12Shared constructor.
+std::uint64_t nextD3D12SharedGeneration = 1;
+} // namespace
 
 void D3D12Shared::createAll()
 {
@@ -503,16 +659,25 @@ void D3D12Shared::createDevice()
 {
     // Before the device, and not merely first: the probe's own device has to
     // be gone before this one is made. See probeDriverQuirks.
-    quirks = probeDriverQuirks();
-    device = createHardwareOrWarpDevice();
+    const auto onSoftwareRenderer = usesSoftwareRenderer();
+    quirks = probeDriverQuirks(onSoftwareRenderer);
+    auto created = createHardwareOrWarpDevice(onSoftwareRenderer);
+
+    {
+        auto lock = Threads::ScopedLock {referenceLock};
+        device = created;
+    }
+
     adapterName = describeAdapter(device.get());
 }
 
 void D3D12Shared::createRootSignatures()
 {
+    const auto samplerTables = !quirks.samplerTablesIgnoreOffset;
+
     D3D12_DESCRIPTOR_RANGE srvRanges[maxTextureSlots] = {};
-    D3D12_ROOT_PARAMETER
-    renderParams[2 * maxUniformSlots + maxTextureSlots + 2 * maxBufferSlots];
+    D3D12_DESCRIPTOR_RANGE samplerRanges[maxTextureSlots] = {};
+    D3D12_ROOT_PARAMETER renderParams[renderParamCount] = {};
 
     for (auto slot = 0; slot < maxUniformSlots; ++slot)
     {
@@ -522,13 +687,18 @@ void D3D12Shared::createRootSignatures()
             rootCBV(static_cast<UINT>(slot), D3D12_SHADER_VISIBILITY_PIXEL);
     }
 
+    // Visible to every stage, so a vertex shader samples through the same tables
+    // and a slot is one binding the two stages share. The signature spends 56 of
+    // its 64 DWORDs - four root CBVs, sixteen root SRVs and sixteen tables - so a
+    // vertex table and sampler table per slot, sixteen more, do not fit.
     for (auto slot = 0; slot < maxTextureSlots; ++slot)
     {
         srvRanges[slot].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
         srvRanges[slot].NumDescriptors = 1;
         srvRanges[slot].BaseShaderRegister = static_cast<UINT>(slot);
 
-        renderParams[renderTextureParam(slot)] = rootTable(&srvRanges[slot]);
+        renderParams[renderTextureParam(slot)] =
+            rootTable(&srvRanges[slot], D3D12_SHADER_VISIBILITY_ALL);
     }
 
     // The storage buffers a vertex or fragment stage subscripts. Root
@@ -557,20 +727,27 @@ void D3D12Shared::createRootSignatures()
     // to descriptor 0 of the bound heap, so all textures in the process sample
     // through whichever sampler happens to be first. Static samplers never reach
     // a heap and are unaffected. See TextureSampling.
-    D3D12_STATIC_SAMPLER_DESC staticSamplers[samplingConfigurations] = {};
+    D3D12_STATIC_SAMPLER_DESC
+    staticSamplers[samplingConfigurations + maxTextureSlots] = {};
 
     for (auto configuration = 0; configuration < samplingConfigurations;
          ++configuration)
     {
-        const auto linear = (configuration & 2) != 0;
-        const auto repeat = (configuration & 1) != 0;
-        const auto address = repeat ? D3D12_TEXTURE_ADDRESS_MODE_WRAP
-                                    : D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        const auto sampling = samplingConfiguration(configuration);
+        const auto linear = sampling.filter == TextureFilter::Linear;
+        const auto compare = sampling.compare == TextureCompare::LessEqual;
+        const auto address = sampling.addressMode == TextureAddressMode::Repeat
+                                 ? D3D12_TEXTURE_ADDRESS_MODE_WRAP
+                                 : D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
 
         auto& sampler = staticSamplers[configuration];
 
-        sampler.Filter = linear ? D3D12_FILTER_MIN_MAG_MIP_LINEAR
-                                : D3D12_FILTER_MIN_MAG_MIP_POINT;
+        if (compare)
+            sampler.Filter = linear ? D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR
+                                    : D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT;
+        else
+            sampler.Filter = linear ? D3D12_FILTER_MIN_MAG_MIP_LINEAR
+                                    : D3D12_FILTER_MIN_MAG_MIP_POINT;
         sampler.AddressU = address;
         sampler.AddressV = address;
         sampler.AddressW = address;
@@ -579,25 +756,58 @@ void D3D12Shared::createRootSignatures()
         // Not left at 0: zero is not a legal D3D12_COMPARISON_FUNC (they run
         // 1..8), and a static sampler is validated when the root signature is
         // serialised rather than quietly ignored.
-        sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        sampler.ComparisonFunc = compare ? D3D12_COMPARISON_FUNC_LESS_EQUAL
+                                         : D3D12_COMPARISON_FUNC_ALWAYS;
         sampler.BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
         sampler.ShaderRegister = static_cast<UINT>(configuration);
-        sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     }
 
+    // The per-bind samplers, at s<samplerRegisterBase + slot>: a one-descriptor
+    // sampler table per texture slot that RenderPass::setFragmentTexture points
+    // at a Sampler's descriptor - or, where the driver mishandles sampler
+    // tables, a fixed static sampler at the same register, so a shader declaring
+    // one still compiles against this signature and samples something sane.
+    for (auto slot = 0; slot < maxTextureSlots; ++slot)
+    {
+        if (samplerTables)
+        {
+            samplerRanges[slot].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+            samplerRanges[slot].NumDescriptors = 1;
+            samplerRanges[slot].BaseShaderRegister = samplerRegister(slot);
+
+            renderParams[renderSamplerParam(slot)] =
+                rootTable(&samplerRanges[slot], D3D12_SHADER_VISIBILITY_ALL);
+        }
+        else
+        {
+            staticSamplers[samplingConfigurations + slot] =
+                fallbackPerBindSampler(slot, D3D12_SHADER_VISIBILITY_ALL);
+        }
+    }
+
+    const auto perBindParams = samplerTables ? maxTextureSlots : 0;
+    const auto perBindStatics = samplerTables ? 0 : maxTextureSlots;
+
     D3D12_ROOT_SIGNATURE_DESC renderDesc = {};
-    renderDesc.NumParameters = static_cast<UINT>(std::size(renderParams));
+    renderDesc.NumParameters =
+        static_cast<UINT>(renderParamCount - maxTextureSlots + perBindParams);
     renderDesc.pParameters = renderParams;
-    renderDesc.NumStaticSamplers = static_cast<UINT>(std::size(staticSamplers));
+    renderDesc.NumStaticSamplers =
+        static_cast<UINT>(samplingConfigurations + perBindStatics);
     renderDesc.pStaticSamplers = staticSamplers;
     renderDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 
-    renderRootSignature = makeRootSignature(device.get(), renderDesc);
+    auto renderSignature = makeRootSignature(device.get(), renderDesc);
+
+    {
+        auto lock = Threads::ScopedLock {referenceLock};
+        renderRootSignature = renderSignature;
+    }
 
     D3D12_DESCRIPTOR_RANGE computeSrvRanges[maxTextureSlots] = {};
     D3D12_DESCRIPTOR_RANGE computeUavRanges[maxTextureSlots] = {};
-    D3D12_ROOT_PARAMETER
-    computeParams[maxUniformSlots + 2 * maxBufferSlots + 2 * maxTextureSlots];
+    D3D12_ROOT_PARAMETER computeParams[computeParamCount] = {};
 
     for (auto slot = 0; slot < maxUniformSlots; ++slot)
         computeParams[computeCBVParam(slot)] =
@@ -636,18 +846,26 @@ void D3D12Shared::createRootSignatures()
     // one read the identical emitted source. Only the visibility differs, for
     // the reason rootTable takes one: a compute root signature accepts nothing
     // but ALL.
-    D3D12_STATIC_SAMPLER_DESC computeSamplers[samplingConfigurations] = {};
+    D3D12_STATIC_SAMPLER_DESC
+    computeSamplers[samplingConfigurations + maxTextureSlots] = {};
 
-    for (auto i = 0; i < samplingConfigurations; ++i)
+    for (auto i = 0; i < samplingConfigurations + perBindStatics; ++i)
     {
         computeSamplers[i] = staticSamplers[i];
         computeSamplers[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     }
 
+    if (samplerTables)
+        for (auto slot = 0; slot < maxTextureSlots; ++slot)
+            computeParams[computeSamplerParam(slot)] =
+                rootTable(&samplerRanges[slot], D3D12_SHADER_VISIBILITY_ALL);
+
     D3D12_ROOT_SIGNATURE_DESC computeDesc = {};
-    computeDesc.NumParameters = static_cast<UINT>(std::size(computeParams));
+    computeDesc.NumParameters =
+        static_cast<UINT>(computeParamCount - maxTextureSlots + perBindParams);
     computeDesc.pParameters = computeParams;
-    computeDesc.NumStaticSamplers = static_cast<UINT>(std::size(computeSamplers));
+    computeDesc.NumStaticSamplers =
+        static_cast<UINT>(samplingConfigurations + perBindStatics);
     computeDesc.pStaticSamplers = computeSamplers;
 
     computeRootSignature = makeRootSignature(device.get(), computeDesc);
@@ -680,6 +898,31 @@ ID3D12CommandSignature* D3D12Shared::getDispatchSignature()
                                    dispatchSignature.put_void());
 
     return dispatchSignature.get();
+}
+
+ID3D12CommandSignature* D3D12Shared::getDrawSignature(bool indexed, UINT stride)
+{
+    if (device == nullptr)
+        return nullptr;
+
+    auto& signature = drawSignatures[{indexed, stride}];
+
+    if (signature != nullptr)
+        return signature.get();
+
+    D3D12_INDIRECT_ARGUMENT_DESC argument = {};
+    argument.Type = indexed ? D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED
+                            : D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+
+    D3D12_COMMAND_SIGNATURE_DESC desc = {};
+    desc.ByteStride = stride;
+    desc.NumArgumentDescs = 1;
+    desc.pArgumentDescs = &argument;
+
+    device->CreateCommandSignature(
+        &desc, nullptr, __uuidof(ID3D12CommandSignature), signature.put_void());
+
+    return signature.get();
 }
 
 namespace
@@ -784,22 +1027,200 @@ const D3D12Shared::DepthResolveShader&
     desc.DSVFormat = depthAttachmentFormat(withStencil);
     desc.SampleDesc.Count = 1;
 
-    device->CreateGraphicsPipelineState(
+    const auto hr = device->CreateGraphicsPipelineState(
         &desc, __uuidof(ID3D12PipelineState), shader.state.put_void());
+
+    if (FAILED(hr))
+        LOGF("D3D12Context: the depth-resolve pipeline failed (0x{:08X})",
+             static_cast<unsigned>(hr));
 
     return shader;
 }
 
+namespace
+{
+// Level n from level n - 1, each output texel the mean of the two, four or
+// eight under it, an odd edge clamped onto its last texel. Read and written
+// through UAVs because D3D12 tracks the resource's state whole: one level
+// cannot be a shader resource while the next is unordered access.
+constexpr auto mipSource = R"(
+#if MIP_KIND == 2
+RWTexture3D<float4> source : register(MIP_SOURCE);
+RWTexture3D<float4> target : register(MIP_TARGET);
+
+[numthreads(4, 4, 4)]
+void computeMain(uint3 id : SV_DispatchThreadID)
+{
+    uint width, height, depth;
+    target.GetDimensions(width, height, depth);
+
+    if (id.x >= width || id.y >= height || id.z >= depth)
+        return;
+
+    uint sourceWidth, sourceHeight, sourceDepth;
+    source.GetDimensions(sourceWidth, sourceHeight, sourceDepth);
+    uint3 last = uint3(sourceWidth, sourceHeight, sourceDepth) - 1;
+
+    float4 sum = 0.0;
+
+    for (uint corner = 0; corner < 8; ++corner)
+    {
+        uint3 offset = uint3(corner & 1, (corner >> 1) & 1, corner >> 2);
+        sum += source[min(id * 2 + offset, last)];
+    }
+
+    target[id] = sum * 0.125;
+}
+#elif MIP_KIND == 1
+RWTexture2DArray<float4> source : register(MIP_SOURCE);
+RWTexture2DArray<float4> target : register(MIP_TARGET);
+
+[numthreads(8, 8, 1)]
+void computeMain(uint3 id : SV_DispatchThreadID)
+{
+    uint width, height, slices;
+    target.GetDimensions(width, height, slices);
+
+    if (id.x >= width || id.y >= height || id.z >= slices)
+        return;
+
+    uint sourceWidth, sourceHeight, sourceSlices;
+    source.GetDimensions(sourceWidth, sourceHeight, sourceSlices);
+    uint2 last = uint2(sourceWidth, sourceHeight) - 1;
+    uint2 at = id.xy * 2;
+
+    float4 sum = source[uint3(min(at, last), id.z)]
+                 + source[uint3(min(at + uint2(1, 0), last), id.z)]
+                 + source[uint3(min(at + uint2(0, 1), last), id.z)]
+                 + source[uint3(min(at + uint2(1, 1), last), id.z)];
+
+    target[id] = sum * 0.25;
+}
+#else
+RWTexture2D<float4> source : register(MIP_SOURCE);
+RWTexture2D<float4> target : register(MIP_TARGET);
+
+[numthreads(8, 8, 1)]
+void computeMain(uint3 id : SV_DispatchThreadID)
+{
+    uint width, height;
+    target.GetDimensions(width, height);
+
+    if (id.x >= width || id.y >= height)
+        return;
+
+    uint sourceWidth, sourceHeight;
+    source.GetDimensions(sourceWidth, sourceHeight);
+    uint2 last = uint2(sourceWidth, sourceHeight) - 1;
+    uint2 at = id.xy * 2;
+
+    float4 sum = source[min(at, last)] + source[min(at + uint2(1, 0), last)]
+                 + source[min(at + uint2(0, 1), last)]
+                 + source[min(at + uint2(1, 1), last)];
+
+    target[id.xy] = sum * 0.25;
+}
+#endif
+)";
+
+winrt::com_ptr<ID3DBlob> compileMipKernel(int kind)
+{
+    const auto kindName = std::to_string(kind);
+    const auto sourceRegister = "u" + std::to_string(computeTextureRegister(0));
+    const auto targetRegister = "u" + std::to_string(computeTextureRegister(1));
+
+    const D3D_SHADER_MACRO defines[] = {{"MIP_KIND", kindName.c_str()},
+                                        {"MIP_SOURCE", sourceRegister.c_str()},
+                                        {"MIP_TARGET", targetRegister.c_str()},
+                                        {nullptr, nullptr}};
+
+    auto code = winrt::com_ptr<ID3DBlob>();
+    auto errors = winrt::com_ptr<ID3DBlob>();
+
+    if (FAILED(D3DCompile(mipSource,
+                          std::strlen(mipSource),
+                          nullptr,
+                          defines,
+                          nullptr,
+                          "computeMain",
+                          "cs_5_0",
+                          D3DCOMPILE_ENABLE_STRICTNESS,
+                          0,
+                          code.put(),
+                          errors.put())))
+    {
+        if (errors != nullptr)
+            LOG(static_cast<const char*>(errors->GetBufferPointer()));
+
+        return nullptr;
+    }
+
+    return code;
+}
+} // namespace
+
+ID3D12PipelineState* D3D12Shared::getMipShader(int kind)
+{
+    if (kind < 0 || kind > 2 || device == nullptr || computeRootSignature == nullptr)
+        return nullptr;
+
+    auto& state = mipShaders[kind];
+
+    if (state != nullptr)
+        return state.get();
+
+    const auto code = compileMipKernel(kind);
+
+    if (code == nullptr)
+        return nullptr;
+
+    D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {};
+    desc.pRootSignature = computeRootSignature.get();
+    desc.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+
+    const auto hr = device->CreateComputePipelineState(
+        &desc, __uuidof(ID3D12PipelineState), state.put_void());
+
+    if (FAILED(hr))
+        LOGF("D3D12Context: a mip-generation pipeline failed (0x{:08X})",
+             static_cast<unsigned>(hr));
+
+    return state.get();
+}
+
+winrt::com_ptr<ID3D12Device> D3D12Shared::deviceReference() const
+{
+    auto lock = Threads::ScopedLock {referenceLock};
+    return device;
+}
+
+winrt::com_ptr<ID3D12RootSignature> D3D12Shared::renderRootSignatureReference() const
+{
+    auto lock = Threads::ScopedLock {referenceLock};
+    return renderRootSignature;
+}
+
 void D3D12Shared::recreateAfterDeviceLoss()
 {
-    renderRootSignature = nullptr;
+    {
+        auto lock = Threads::ScopedLock {referenceLock};
+        renderRootSignature = nullptr;
+    }
+
     computeRootSignature = nullptr;
     dispatchSignature = nullptr;
+    drawSignatures.clear();
 
     for (auto& shader: depthResolveShaders)
         shader = {};
 
-    device = nullptr;
+    for (auto& state: mipShaders)
+        state = nullptr;
+
+    {
+        auto lock = Threads::ScopedLock {referenceLock};
+        device = nullptr;
+    }
 
     ++generation;
     createAll();
@@ -807,15 +1228,31 @@ void D3D12Shared::recreateAfterDeviceLoss()
 
 D3D12Shared& getD3D12Shared()
 {
-    static auto shared = D3D12Shared();
-    return shared;
+    return d3d12SharedHolder().get(
+        [](std::optional<D3D12Shared>& shared)
+        {
+            [[maybe_unused]] static const auto listening =
+                (listenToTheGraphicsLayer(), true);
+
+            shared.emplace(nextD3D12SharedGeneration);
+        });
+}
+
+void releaseD3D12Shared()
+{
+    auto& holder = d3d12SharedHolder();
+
+    if (auto* shared = holder.find())
+        nextD3D12SharedGeneration = shared->getGeneration() + 1;
+
+    holder.release();
 }
 
 D3D12Context::D3D12Context(D3D12_COMMAND_LIST_TYPE type)
     : queueType(type)
     , owningThreadId(GetCurrentThreadId())
+    , fenceEvent(CreateEventW(nullptr, FALSE, FALSE, nullptr))
 {
-    fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     createAll();
 }
 
@@ -823,9 +1260,6 @@ D3D12Context::~D3D12Context()
 {
     if (isValid())
         waitIdle();
-
-    if (fenceEvent != nullptr)
-        CloseHandle(fenceEvent);
 }
 
 void D3D12Context::createAll()
@@ -921,9 +1355,68 @@ void D3D12Context::createNullDescriptors()
     }
 }
 
+namespace
+{
+winrt::com_ptr<ID3D12Resource> makeUnboundBuffer(ID3D12Device* device,
+                                                 D3D12_RESOURCE_FLAGS flags)
+{
+    if (device == nullptr)
+        return nullptr;
+
+    D3D12_HEAP_PROPERTIES heap = {};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+    D3D12_RESOURCE_DESC desc = {};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    desc.Flags = flags;
+
+    auto buffer = winrt::com_ptr<ID3D12Resource>();
+
+    if (FAILED(device->CreateCommittedResource(&heap,
+                                               D3D12_HEAP_FLAG_NONE,
+                                               &desc,
+                                               D3D12_RESOURCE_STATE_COMMON,
+                                               nullptr,
+                                               __uuidof(ID3D12Resource),
+                                               buffer.put_void())))
+        return nullptr;
+
+    return buffer;
+}
+
+D3D12_GPU_VIRTUAL_ADDRESS addressOf(const winrt::com_ptr<ID3D12Resource>& buffer)
+{
+    return buffer != nullptr ? buffer->GetGPUVirtualAddress() : 0;
+}
+} // namespace
+
+D3D12_GPU_VIRTUAL_ADDRESS D3D12Context::getUnboundReadBufferAddress()
+{
+    if (unboundReadBuffer == nullptr)
+        unboundReadBuffer = makeUnboundBuffer(getDevice(), D3D12_RESOURCE_FLAG_NONE);
+
+    return addressOf(unboundReadBuffer);
+}
+
+D3D12_GPU_VIRTUAL_ADDRESS D3D12Context::getUnboundWriteBufferAddress()
+{
+    if (unboundWriteBuffer == nullptr)
+        unboundWriteBuffer = makeUnboundBuffer(
+            getDevice(), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+
+    return addressOf(unboundWriteBuffer);
+}
+
 void D3D12Context::releaseAll()
 {
     retired.clear();
+    retiredDescriptors.clear();
     staging.clear();
     readback.clear();
     constantPages.clear();
@@ -941,6 +1434,8 @@ void D3D12Context::releaseAll()
     nullTexture = {};
     nullTextureUAV = {};
     nullSampler = {};
+    unboundReadBuffer = nullptr;
+    unboundWriteBuffer = nullptr;
     fence = nullptr;
     queue = nullptr;
 }
@@ -1001,6 +1496,11 @@ DescriptorSlot D3D12Context::allocateFrom(DescriptorAllocator& allocator)
     if (allocator.heap == nullptr)
         return {};
 
+    // Slots come back only as their fences pass, so a full heap may be holding
+    // some that already have.
+    if (allocator.freeList.empty() && allocator.next >= allocator.capacity)
+        purgeRetired();
+
     auto index = UINT {0};
 
     if (!allocator.freeList.empty())
@@ -1050,7 +1550,20 @@ void D3D12Context::freeFrom(DescriptorAllocator& allocator,
     if (slot.generation != generation || allocator.heap == nullptr)
         return;
 
-    allocator.freeList.push_back(slot.index);
+    retiredDescriptors.add({&allocator, slot.index, 0, false});
+}
+
+void D3D12Context::returnRetiredDescriptors()
+{
+    retiredDescriptors.eraseIf(
+        [this](const RetiredDescriptor& entry)
+        {
+            if (!entry.stamped || !hasCompleted(entry.fenceValue))
+                return false;
+
+            entry.allocator->freeList.push_back(entry.index);
+            return true;
+        });
 }
 
 DescriptorSlot D3D12Context::allocateTextureDescriptor()
@@ -1120,7 +1633,18 @@ void D3D12Context::purgeRetired()
                 entry.stamped = true;
             }
         }
+
+        for (auto& entry: retiredDescriptors)
+        {
+            if (!entry.stamped)
+            {
+                entry.fenceValue = lastSubmittedValue;
+                entry.stamped = true;
+            }
+        }
     }
+
+    returnRetiredDescriptors();
 
     // Each goes as its own value passes. Waiting instead for the fence to be
     // past *everything* ever submitted is what this used to do, and under
@@ -1312,10 +1836,8 @@ void D3D12Context::reportFailedClose() const
     auto* device = getDevice();
     const auto reason = device != nullptr ? device->GetDeviceRemovedReason() : S_OK;
 
-    char code[16] = {};
-    std::snprintf(code, sizeof(code), "0x%08lX", static_cast<unsigned long>(reason));
-
-    LOG("D3D12Context: a recording failed to close; device removed reason ", code);
+    LOGF("D3D12Context: a recording failed to close; device removed reason 0x{:08X}",
+         static_cast<unsigned long>(reason));
 }
 
 void D3D12Context::discard(CommandContext* commands)
@@ -1352,11 +1874,11 @@ bool D3D12Context::hasCompleted(std::uint64_t value) const
 
 void D3D12Context::waitFor(std::uint64_t value)
 {
-    if (fence == nullptr || fenceEvent == nullptr || hasCompleted(value))
+    if (fence == nullptr || !fenceEvent || hasCompleted(value))
         return;
 
-    if (SUCCEEDED(fence->SetEventOnCompletion(value, fenceEvent)))
-        WaitForSingleObject(fenceEvent, INFINITE);
+    if (SUCCEEDED(fence->SetEventOnCompletion(value, fenceEvent.get())))
+        WaitForSingleObject(fenceEvent.get(), INFINITE);
 }
 
 void D3D12Context::waitIdle()
@@ -1543,7 +2065,7 @@ D3D12Context::ConstantPage* D3D12Context::pageFor(CommandContext& commands,
     return take(constantPages.size() - 1);
 }
 
-ID3D12Resource* D3D12Context::acquirePooled(Vector<StagingBuffer>& pool,
+ID3D12Resource* D3D12Context::acquirePooled(Vector<StagingBuffer>& poolToUse,
                                             Vector<int>& taken,
                                             std::size_t bytes,
                                             D3D12_HEAP_TYPE heapType)
@@ -1557,9 +2079,9 @@ ID3D12Resource* D3D12Context::acquirePooled(Vector<StagingBuffer>& pool,
     // A free slot already big enough is the common case once the traffic
     // settles: every frame of a given clip, and every run of a given model,
     // moves exactly the same number of bytes.
-    for (auto index = 0; index < pool.size(); ++index)
+    for (auto index = 0; index < poolToUse.size(); ++index)
     {
-        auto& slot = pool[index];
+        auto& slot = poolToUse[index];
 
         if (isFree(slot) && slot.bytes >= bytes)
         {
@@ -1571,9 +2093,9 @@ ID3D12Resource* D3D12Context::acquirePooled(Vector<StagingBuffer>& pool,
 
     // Otherwise grow a free slot rather than adding one, so a stream that
     // switches to a larger frame size does not strand the old buffers.
-    for (auto index = 0; index < pool.size(); ++index)
+    for (auto index = 0; index < poolToUse.size(); ++index)
     {
-        auto& slot = pool[index];
+        auto& slot = poolToUse[index];
 
         if (!isFree(slot))
             continue;
@@ -1602,8 +2124,8 @@ ID3D12Resource* D3D12Context::acquirePooled(Vector<StagingBuffer>& pool,
     slot.lent = true;
 
     auto* resource = slot.resource.get();
-    pool.add(std::move(slot));
-    taken.add(pool.size() - 1);
+    poolToUse.add(std::move(slot));
+    taken.add(poolToUse.size() - 1);
     return resource;
 }
 
@@ -1621,17 +2143,17 @@ ID3D12Resource* D3D12Context::acquireReadbackBuffer(CommandContext& commands,
         readback, commands.readbackTaken, bytes, D3D12_HEAP_TYPE_READBACK);
 }
 
-void D3D12Context::returnPooled(Vector<StagingBuffer>& pool,
+void D3D12Context::returnPooled(Vector<StagingBuffer>& poolToUse,
                                 Vector<int>& taken,
                                 std::uint64_t freeAt)
 {
     for (auto index: taken)
     {
-        if (index < 0 || index >= pool.size())
+        if (index < 0 || index >= poolToUse.size())
             continue;
 
-        pool[index].lent = false;
-        pool[index].freeAt = freeAt;
+        poolToUse[index].lent = false;
+        poolToUse[index].freeAt = freeAt;
     }
 
     taken.clear();

@@ -1,7 +1,5 @@
 #include "LayerRenderer.h"
 
-#include "ClipShader.h"
-
 #include <algorithm>
 
 namespace eacp::UI
@@ -55,10 +53,9 @@ struct LayerRenderer::Program final : GPU::ShaderProgram
         auto local =
             float2(corner.x() * destination.z(), corner.y() * destination.w());
 
-        auto placed = float2(matrix.x() * local.x() + matrix.z() * local.y()
-                                 + offset.x(),
-                             matrix.y() * local.x() + matrix.w() * local.y()
-                                 + offset.y());
+        auto placed =
+            float2(matrix.x() * local.x() + matrix.z() * local.y() + offset.x(),
+                   matrix.y() * local.x() + matrix.w() * local.y() + offset.y());
 
         auto position =
             float2(destination.x() + placed.x(), destination.y() + placed.y());
@@ -77,13 +74,30 @@ struct LayerRenderer::Program final : GPU::ShaderProgram
         // The colour, weighted by the coverage the layer pass left in the alpha
         // channel. Divided out here and multiplied back by the blend, which is
         // exact wherever there is any coverage to divide by.
+        //
+        // An opaque layer is a solid rectangle whatever its alpha says, as a
+        // GPUView is: its colour is taken as it stands, at full coverage.
         auto coverage = max(sampled.w(), smallestCoverage);
-        auto colour = sampled.xyz() / coverage;
+        auto colour = mix(sampled.xyz() / coverage, sampled.xyz(), opaque);
 
-        auto alpha = sampled.w() * opacity
-                     * clipCoverage(fragPosition, clipRegion, clipMask, clipAtlas);
+        auto alpha = max(sampled.w(), opaque) * opacity
+                     * clip.coverage(fragPosition, clipAtlas);
 
         setFragment(float4(colour.x(), colour.y(), colour.z(), alpha));
+    }
+
+    void reflectMembers(GPU::ShaderVisitor& visitor) override
+    {
+        EACP_GPU_FIELDS(visitor,
+                        screenSize,
+                        destination,
+                        contentUV,
+                        opacity,
+                        opaque,
+                        matrix,
+                        offset)
+        clip.reflect(visitor);
+        EACP_GPU_FIELDS(visitor, content, clipAtlas)
     }
 
     GPU::Uniform<GPU::Float2> screenSize;
@@ -91,25 +105,16 @@ struct LayerRenderer::Program final : GPU::ShaderProgram
     GPU::Uniform<GPU::Float4> contentUV;
     GPU::Uniform<GPU::Float> opacity;
 
+    // 1 for a layer whose alpha is ignored, 0 for one composited by it.
+    GPU::Uniform<GPU::Float> opaque;
+
     // The layer's transform, as SVG writes it: (a, b, c, d) and (tx, ty).
     GPU::Uniform<GPU::Float4> matrix;
     GPU::Uniform<GPU::Float2> offset;
 
-    GPU::Uniform<GPU::Float4> clipRegion;
-    GPU::Uniform<GPU::Float4> clipMask;
+    GPUWidgets::ClipUniforms clip;
     GPU::Uniform<GPU::Texture2D> content;
     GPU::Uniform<GPU::Texture2D> clipAtlas;
-
-    EACP_SHADER(screenSize,
-                destination,
-                contentUV,
-                opacity,
-                matrix,
-                offset,
-                clipRegion,
-                clipMask,
-                content,
-                clipAtlas)
 };
 
 LayerRenderer::LayerRenderer(Point logicalSizeToUse,
@@ -156,6 +161,7 @@ void LayerRenderer::draw(GPU::RenderPass& pass,
         Array<float, 4> {destination.x, destination.y, destination.w, destination.h};
     program->contentUV = Array<float, 4> {uv.x, uv.y, uv.w, uv.h};
     program->opacity = layer.getOpacity();
+    program->opaque = layer.opaque ? 1.f : 0.f;
 
     const auto& placement = layer.getTransform();
 
@@ -163,11 +169,7 @@ void LayerRenderer::draw(GPU::RenderPass& pass,
         Array<float, 4> {placement.a, placement.b, placement.c, placement.d};
     program->offset = Array {placement.tx, placement.ty};
 
-    packClipMask(clip,
-                 atlas.getOpaqueUV(),
-                 program->clipRegion.value,
-                 program->clipMask.value);
-
+    program->clip.set(clip, atlas.getOpaqueUV());
     program->content = layer.getTexture();
     program->clipAtlas = atlas.getTexture();
 

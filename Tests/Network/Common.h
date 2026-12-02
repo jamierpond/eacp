@@ -1,10 +1,144 @@
 #pragma once
 
+#include <eacp/Core/Threads/Mutex.h>
+#include <eacp/Core/Threads/Thread.h>
+#include <eacp/Core/Utils/StdPath.h>
+#include <eacp/Core/Utils/Time.h>
 #include <eacp/Network/Network.h>
+#include <Miro/Reflect.h>
 #include <NanoTest/NanoTest.h>
 
-#include <condition_variable>
-#include <mutex>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iterator>
+#include <string>
+#include <system_error>
+
+// Only a guard against a wedged fetch, never a speed bound: a stalled CI
+// runner has stretched a loopback fetch that takes milliseconds past 5 s.
+constexpr auto fetchTimeout = eacp::Time::MS {30000};
+
+// Every server here binds port 0 and reports back what it got. Fixed ports do
+// not survive this suite: NanoTest's CTest discovery runs each case in its own
+// process, so a per-process counter hands every concurrent case the same number,
+// and SO_REUSEADDR lets them all bind it and steal each other's connections.
+inline std::string baseUrl(int port)
+{
+    return "http://127.0.0.1:" + std::to_string(port);
+}
+
+inline std::string tempPath(const std::string& name)
+{
+    auto path = std::filesystem::temp_directory_path() / ("eacp-" + name);
+    auto ec = std::error_code();
+    std::filesystem::remove(path, ec);
+    return path.string();
+}
+
+inline eacp::FilePath scratchDirectory(const std::string& name)
+{
+    auto path = std::filesystem::temp_directory_path() / ("eacp-" + name);
+    auto ignored = std::error_code {};
+    std::filesystem::remove_all(path, ignored);
+    return eacp::FilePath {path};
+}
+
+inline std::string readFile(const std::string& path)
+{
+    auto file = std::ifstream(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(file),
+                       std::istreambuf_iterator<char>());
+}
+
+inline bool exists(const eacp::FilePath& path)
+{
+    return std::filesystem::exists(eacp::toStdPath(path));
+}
+
+// A handler that blocks has to run off the event loop, which is the same
+// loop the reply has to travel back through.
+inline eacp::HTTP::ServerOptions threadPoolOptions()
+{
+    auto options = eacp::HTTP::ServerOptions();
+    options.threading = eacp::HTTP::ServerThreadingMode::ThreadPool;
+    options.threadPoolSize = 2;
+    return options;
+}
+
+inline bool runOffTheLoop(const std::function<void()>& work,
+                          eacp::Time::MS budget = fetchTimeout)
+{
+    auto worker = eacp::Threads::Thread();
+
+    auto startWorker = [&]
+    {
+        auto runAndStop = [&]
+        {
+            work();
+            eacp::Threads::callAsync([] { eacp::Threads::stopEventLoop(); });
+        };
+
+        worker.start(runAndStop);
+    };
+
+    auto stopped = eacp::Threads::runEventLoopFor(budget, startWorker);
+
+    worker.join();
+
+    return stopped;
+}
+
+inline eacp::HTTP::Response performOffTheLoop(eacp::HTTP::Server& server,
+                                              const eacp::HTTP::Request& req)
+{
+    auto response = eacp::HTTP::Response();
+    auto perform = [&] { response = req.perform(); };
+    nano::check(runOffTheLoop(perform));
+    server.stop();
+    return response;
+}
+
+struct Exchange
+{
+    eacp::HTTP::Response clientResponse;
+    bool completed = false;
+};
+
+inline void performExchange(eacp::HTTP::Server& server,
+                            const eacp::HTTP::Request& clientRequest,
+                            Exchange& out)
+{
+    auto worker = eacp::Threads::Thread();
+
+    auto stopped = eacp::Threads::runEventLoopFor(
+        eacp::Time::MS {5000},
+        [&]
+        {
+            worker.start(
+                [&]
+                {
+                    out.clientResponse = eacp::HTTP::httpRequest(clientRequest);
+                    eacp::Threads::callAsync([] { eacp::Threads::stopEventLoop(); });
+                });
+        });
+
+    worker.join();
+    out.completed = stopped;
+    server.stop();
+}
+
+struct GreetRequest
+{
+    std::string name;
+    MIRO_REFLECT(name)
+};
+
+struct GreetResponse
+{
+    std::string greeting;
+    MIRO_REFLECT(greeting)
+};
 
 // A bound for calls that must not wait for a server that is deliberately
 // stalled - the client's own timeout, or the fact that a request is
@@ -29,21 +163,21 @@ struct StallGate
 
     void wait()
     {
-        auto lock = std::unique_lock(mutex);
-        opened.wait_for(lock, std::chrono::seconds(10), [this] { return isOpen; });
+        auto lock = eacp::Threads::ScopedLock(mutex);
+        opened.waitFor(lock, eacp::Time::MS {10000}, [this] { return isOpen; });
     }
 
     void release()
     {
         {
-            auto lock = std::scoped_lock(mutex);
+            auto lock = eacp::Threads::ScopedLock(mutex);
             isOpen = true;
         }
 
-        opened.notify_all();
+        opened.notifyAll();
     }
 
-    std::mutex mutex;
-    std::condition_variable opened;
+    eacp::Threads::Mutex mutex;
+    eacp::Threads::ConditionVariable opened;
     bool isOpen = false;
 };

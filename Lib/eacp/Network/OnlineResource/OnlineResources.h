@@ -2,8 +2,9 @@
 
 #include "OnlineResource.h"
 
+#include <eacp/Core/Threads/Mutex.h>
+
 #include <functional>
-#include <mutex>
 #include <optional>
 
 namespace eacp
@@ -63,8 +64,10 @@ public:
         // Set while status is failed.
         std::string error;
 
-        bool isFetching() const { return status == Status::fetching; }
+        bool isFetching() const;
     };
+
+    OnlineResources();
 
     static OnlineResources& get();
 
@@ -136,8 +139,8 @@ private:
     void reportFinished(const FilePath& path, const OnlineResource::Result& result);
     void reportRemoved(const FilePath& path);
 
-    mutable std::mutex mutex;
-    FilePath directory = FilePath::appSupportDirectory() / "Resources";
+    mutable Threads::Mutex mutex;
+    FilePath directory;
     Vector<Record> records;
     Vector<Listener> listeners;
     ListenerId nextListenerId = 1;

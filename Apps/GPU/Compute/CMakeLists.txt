@@ -1,12 +1,7 @@
-add_executable(Compute Main.cpp)
+eacp_add_app(Compute Main.cpp Kernels.h)
 target_link_libraries(Compute PRIVATE eacp-gpu)
-
-set(BUNDLE_ID "com.eacp.compute")
-
-set_target_properties(Compute PROPERTIES
-        MACOSX_BUNDLE TRUE
-        MACOSX_BUNDLE_BUNDLE_NAME "Compute"
-        MACOSX_BUNDLE_GUI_IDENTIFIER ${BUNDLE_ID}
-        XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER ${BUNDLE_ID})
+set_target_properties(Compute PROPERTIES MACOSX_BUNDLE TRUE)
 
 set_default_target_setting(Compute)
+
+eacp_add_precompiled_shaders(Compute SOURCES Shaders.cpp)

@@ -1,4 +1,4 @@
-#include <eacp/UI/UI.h>
+#include "Common.h"
 
 #include <NanoTest/NanoTest.h>
 
@@ -22,17 +22,6 @@ namespace
 {
 constexpr auto rowHeight = 20.f;
 
-eacp::Graphics::MouseEvent mouseAt(Point position, int clickCount = 1)
-{
-    auto event = eacp::Graphics::MouseEvent {};
-
-    event.pos = position;
-    event.downPos = position;
-    event.clickCount = clickCount;
-
-    return event;
-}
-
 struct Model final : ListBoxModel
 {
     int getNumRows() override { return rows; }
@@ -47,15 +36,27 @@ struct Model final : ListBoxModel
 
     void rowDoubleClicked(int row) override { lastDoubleClicked = row; }
 
+    void rowClicked(int row, const MouseEvent& event) override
+    {
+        lastClicked = row;
+        lastClickPosition = event.position;
+        selectedWhenClicked = lastSelected;
+        ++clicks;
+    }
+
     int rows = 20;
     int lastSelected = -2;
     int selections = 0;
     int lastDoubleClicked = -1;
+    int lastClicked = -1;
+    Point lastClickPosition;
+    int selectedWhenClicked = -2;
+    int clicks = 0;
 };
 
-struct Harness
+struct ListBoxHarness
 {
-    Harness()
+    ListBoxHarness()
     {
         host.setBounds({0.f, 0.f, 200.f, 100.f});
         host.setRootComponent(root);
@@ -83,7 +84,7 @@ struct Harness
 
 auto tListClickSelects = test("ListBox/clickingARowSelectsIt") = []
 {
-    auto harness = Harness {};
+    auto harness = ListBoxHarness {};
 
     check(harness.list.getNumRows() == 20,
           "the count is read when the model is set");
@@ -106,7 +107,7 @@ auto tListClickSelects = test("ListBox/clickingARowSelectsIt") = []
 auto tListSelectingIsSilent =
     test("ListBox/settingTheSelectionReportsOnlyWhenAsked") = []
 {
-    auto harness = Harness {};
+    auto harness = ListBoxHarness {};
 
     harness.list.setSelectedRow(4);
 
@@ -125,20 +126,70 @@ auto tListSelectingIsSilent =
 
 auto tListDoubleClick = test("ListBox/aSecondClickOnARowIsADoubleClick") = []
 {
-    auto harness = Harness {};
+    auto harness = ListBoxHarness {};
 
     harness.click({50.f, 50.f});
     harness.click({50.f, 50.f}, 2);
 
     check(harness.model.lastDoubleClicked == 2);
+    check(harness.model.clicks == 2, "each press is a click as well");
     check(harness.model.selections == 1,
           "and selecting what is selected is not new");
+};
+
+auto tListRowClicked = test("ListBox/everyClickOnARowIsReported") = []
+{
+    auto harness = ListBoxHarness {};
+
+    harness.click({50.f, 50.f});
+
+    check(harness.model.clicks == 1 && harness.model.lastClicked == 2);
+    check(harness.model.selectedWhenClicked == 2, "after the selection moved");
+    check(harness.model.lastClickPosition == Point {50.f, 50.f});
+
+    harness.click({30.f, 55.f});
+
+    check(harness.model.clicks == 2 && harness.model.lastClicked == 2,
+          "the selected row is clicked again");
+    check(harness.model.selections == 1);
+
+    harness.model.rows = 2;
+    harness.list.updateContent();
+    harness.click({50.f, 90.f});
+
+    check(harness.model.clicks == 2, "a click under the last row is not reported");
+};
+
+auto tListRowClickedHeader = test("ListBox/aClickOnTheHeaderIsNotARowClick") = []
+{
+    auto harness = ListBoxHarness {};
+
+    harness.list.setColumns({{"name", 200.f}});
+    harness.click({50.f, 10.f});
+
+    check(harness.model.clicks == 0);
+};
+
+auto tListRowClickedTouch = test("ListBox/aFingerClicksARowOnTheRelease") = []
+{
+    auto harness = ListBoxHarness {};
+
+    auto touch = mouseAt({50.f, 50.f});
+    touch.fromTouch = true;
+
+    harness.host.mouseDown(touch);
+
+    check(harness.model.clicks == 0);
+
+    harness.host.mouseUp(touch);
+
+    check(harness.model.clicks == 1 && harness.model.lastClicked == 2);
 };
 
 auto tListUpdateContentClamps =
     test("ListBox/updateContentPutsTheSelectionBackInRange") = []
 {
-    auto harness = Harness {};
+    auto harness = ListBoxHarness {};
 
     harness.list.setSelectedRow(18);
     harness.list.scrollToRow(19);
@@ -161,7 +212,7 @@ auto tListUpdateContentClamps =
 
 auto tListScrollToRow = test("ListBox/scrollingToARowMovesAsFarAsItHasTo") = []
 {
-    auto harness = Harness {};
+    auto harness = ListBoxHarness {};
 
     // Five rows fit in a hundred points, so the top five are already there.
     harness.list.scrollToRow(3);
@@ -184,7 +235,7 @@ auto tListScrollToRow = test("ListBox/scrollingToARowMovesAsFarAsItHasTo") = []
 auto tListScrolledRowsAreHit =
     test("ListBox/aScrolledListSelectsWhatIsUnderThePointer") = []
 {
-    auto harness = Harness {};
+    auto harness = ListBoxHarness {};
 
     harness.list.setScrollPosition(50.f);
     harness.click({50.f, 10.f});
@@ -195,7 +246,7 @@ auto tListScrolledRowsAreHit =
 
 auto tListWheelScrolls = test("ListBox/theWheelScrollsTheRows") = []
 {
-    auto harness = Harness {};
+    auto harness = ListBoxHarness {};
 
     auto wheel = mouseAt({50.f, 50.f});
     wheel.delta = {0.f, -1.f};
@@ -216,7 +267,7 @@ auto tListWheelScrolls = test("ListBox/theWheelScrollsTheRows") = []
 // the row arithmetic has to leave room for.
 auto tListColumns = test("ListBox/columnsSplitARowAndLeaveRoomForTheHeader") = []
 {
-    auto harness = Harness {};
+    auto harness = ListBoxHarness {};
 
     harness.list.setColumns({{"time", 60.f}, {"channel", 40.f}, {"message", 100.f}});
     harness.list.setHeaderHeight(24.f);

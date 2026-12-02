@@ -2,6 +2,8 @@
 
 #include "ContentHash.h"
 
+#include <eacp/GPU/Device/Device.h>
+
 #include <algorithm>
 #include <cmath>
 
@@ -103,6 +105,12 @@ Vector<GradientStop> sortedAndClamped(const Vector<GradientStop>& stops)
 } // namespace
 
 GradientRamps::GradientRamps()
+    : GradientRamps(Options {})
+{
+}
+
+GradientRamps::GradientRamps(Options options)
+    : maxRows(std::max(options.maxRows, 1))
 {
     auto descriptor = GPU::TextureDescriptor {};
     descriptor.width = rampWidth;
@@ -161,7 +169,7 @@ void GradientRamps::bake(const Row& source, int row)
     }
 }
 
-float GradientRamps::vForRow(int row)
+float GradientRamps::vForRow(int row) const
 {
     return ((float) row + 0.5f) / (float) maxRows;
 }
@@ -178,5 +186,25 @@ void GradientRamps::commit()
                     pixels.data() + first * rampWidth * 4);
 
     uploadedRows = rows.size();
+}
+
+const GPU::Texture& GradientRamps::getTexture() const
+{
+    return *texture;
+}
+
+int GradientRamps::getRowCount() const
+{
+    return rows.size();
+}
+
+int GradientRamps::getMaxRows() const
+{
+    return maxRows;
+}
+
+int GradientRamps::getDroppedCount() const
+{
+    return dropped;
 }
 } // namespace eacp::UI

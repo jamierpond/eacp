@@ -28,7 +28,7 @@ namespace
 // The loop chains a fixed number of frames and then stops, signalling painted:
 // chaining is what proves rAF keeps firing off-screen rather than landing one
 // frame and stalling.
-const std::string pageHtml = R"HTML(<!doctype html><html><head><style>
+const std::string animationPageHtml = R"HTML(<!doctype html><html><head><style>
   html,body{margin:0;height:100%;background:#e01010}
   canvas{display:block;width:100%;height:100%}
 </style></head><body><canvas id="c"></canvas><script>
@@ -58,16 +58,21 @@ constexpr auto untouchedCentre = "0,0,0,0";
 // How long to let an off-screen rAF loop prove itself absent before concluding
 // it is frozen. Only ever spent in full on the frozen path — the case that
 // expects frames waits for the signal instead.
-constexpr auto frozenSettleTime = eacp::Time::MS {250};
+constexpr auto frozenSettleTime = eacp::Time::MS {100};
 
-struct Fixture
+// Three chained frames ride a hidden page's timers, which WebKit throttles to
+// about 1 Hz and App Nap coalesces further on a loaded runner, so they can take
+// well over the ten seconds a round trip through a live page is given.
+constexpr auto throttledAnimationTimeout = eacp::Time::MS {30000};
+
+struct AnimationFixture
 {
     WebView webView;
     Window window {};
     bool ready = false;
     bool painted = false;
 
-    explicit Fixture(bool driveOffscreen)
+    explicit AnimationFixture(bool driveOffscreen)
         : webView(makeOptions(driveOffscreen))
     {
         window.setContentView(webView);
@@ -76,7 +81,7 @@ struct Fixture
             "ready", [this](const std::string&) { ready = true; });
         webView.addScriptMessageHandler(
             "painted", [this](const std::string&) { painted = true; });
-        webView.loadHTML(pageHtml);
+        webView.loadHTML(animationPageHtml);
         check(Threads::runEventLoopUntil([this] { return ready; },
                                          firstNavigationTimeout));
     }
@@ -89,7 +94,7 @@ struct Fixture
     void waitForPaint()
     {
         check(Threads::runEventLoopUntil([this] { return painted; },
-                                         webViewResultTimeout));
+                                         throttledAnimationTimeout));
     }
 
     static WebView::Options makeOptions(bool driveOffscreen)
@@ -113,7 +118,7 @@ struct Fixture
 // and the canvas ends up painted green.
 auto tDrivesAnimationOffscreen = test("OffscreenAnimation/paintsWhenEnabled") = []
 {
-    auto fix = Fixture {/*driveOffscreen*/ true};
+    auto fix = AnimationFixture {/*driveOffscreen*/ true};
     fix.waitForPaint();
     check(fix.frameCount() == "3");
     check(fix.centre() == paintedCentre);
@@ -126,15 +131,17 @@ auto tDrivesAnimationOffscreen = test("OffscreenAnimation/paintsWhenEnabled") = 
 //   - WebView2 is composition-hosted and always reports itself visible (so that
 //     renderToImageAsync can snapshot it at all), so its rAF keeps firing and
 //     paints the canvas green even off-screen — the flag is redundant there.
+//   - WPE WebKit on Linux renders into a view eacp keeps visible and mapped
+//     with a frame clock of its own, so it behaves as WebView2 does.
 // Either way the default is not "paints regardless": on macOS it establishes
 // that paintsWhenEnabled's green comes from the flag, and on Windows it pins the
 // native-rAF behaviour the flag harmlessly mirrors.
 auto tAnimationDefaultMatchesPlatform =
     test("OffscreenAnimation/frozenByDefault") = []
 {
-    auto fix = Fixture {/*driveOffscreen*/ false};
+    auto fix = AnimationFixture {/*driveOffscreen*/ false};
 
-    if (Platform::isWindows())
+    if (Platform::isWindows() || Platform::isLinux())
     {
         fix.waitForPaint();
         check(fix.centre() == paintedCentre); // native rAF paints it
