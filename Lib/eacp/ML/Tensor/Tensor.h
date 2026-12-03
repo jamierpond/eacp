@@ -30,6 +30,9 @@ class TensorView;
 class Tensor
 {
 public:
+    // Empty until a loader assigns it: what a reflected weights struct starts as.
+    Tensor() = default;
+
     Tensor(GPU::Buffer bufferToUse, std::vector<int> shapeToUse, DType dtypeToUse);
 
     // A tensor over bytes of a buffer other tensors may share, starting
@@ -90,7 +93,7 @@ private:
     std::shared_ptr<const GPU::Buffer> storage;
     std::int64_t offset = 0;
     std::vector<int> shapeValue;
-    DType dtypeValue;
+    DType dtypeValue = DType::F32;
 };
 
 // A rows x cols window onto a tensor: row r starts rowStride elements after
